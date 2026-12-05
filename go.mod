@@ -14,7 +14,7 @@ require (
 	k8s.io/client-go v0.37.1
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	kubevirt.io/api v1.10.0
-	kubevirt.io/containerized-data-importer-api v1.66.1
+	kubevirt.io/containerized-data-importer-api v1.67.0
 	sigs.k8s.io/controller-runtime v0.25.2
 )
 
