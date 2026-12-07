@@ -116,6 +116,9 @@ func (r *ProblemChallengeReconciler) childRequests(ctx context.Context, object c
 				return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(&c)}}
 			}
 			refs = append(refs, s.ContentRef, s.VolumeSnapshotRef, s.VolumeSnapshotContentRef, s.BundleVolumeSnapshotRef, s.BundleVolumeSnapshotContentRef)
+			for _, disk := range s.AdditionalDisks {
+				refs = append(refs, disk.VolumeSnapshotRef, disk.VolumeSnapshotContentRef)
+			}
 		}
 		for _, team := range c.Status.Teams {
 			refs = append(refs, team.CloneRef, team.VMRef, team.PVCRef, team.BundlePVCRef)

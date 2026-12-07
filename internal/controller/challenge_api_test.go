@@ -178,7 +178,7 @@ var _ = Describe("Challenge API lock acquisition", func() {
 			source   *corev1.PersistentVolumeClaim
 			snapshot string
 		}{{teamRootName, root, c.Status.SnapshotRef.VolumeSnapshotRef.Name}, {teamVMName + "-bundle", bundlePVC, c.Status.SnapshotRef.BundleVolumeSnapshotRef.Name}} {
-			restored := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: disk.name, Namespace: p.Namespace}, Spec: *disk.source.Spec.DeepCopy()}
+			restored := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: disk.name, Annotations: map[string]string{restoreNameAnnotation: "tmp-restore-" + string(clone.UID), lastRestoreAnnotation: "tmp-restore-" + string(clone.UID) + "-test"}, Namespace: p.Namespace}, Spec: *disk.source.Spec.DeepCopy()}
 			restored.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: disk.snapshot}
 			Expect(k8sClient.Create(ctx, restored)).To(Succeed())
 			cleanup = append(cleanup, restored)
@@ -200,6 +200,10 @@ var _ = Describe("Challenge API lock acquisition", func() {
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, c)).To(Succeed()) })
 		c.Status.SourceProblem = &labv1alpha1.SourceProblemReference{Name: "source", UID: "problem-uid", Generation: 1, DiskPVCUID: "root-uid", BundlePVCUID: "bundle-uid", BundleSourceHash: "bundle-hash"}
 		c.Status.SnapshotRef = &labv1alpha1.ChallengeSnapshotReference{Name: "snapshot", UID: "snapshot-uid", BundleVolumeSnapshotRef: &labv1alpha1.TeamResourceReference{Name: "bundle-snapshot", UID: "bundle-snapshot-uid"}, BundleVolumeSnapshotContentRef: &labv1alpha1.TeamResourceReference{Name: "bundle-content", UID: "bundle-content-uid"}}
+		c.Status.SnapshotRef.AdditionalDisks = []labv1alpha1.ChallengeDiskSnapshotReference{{
+			Name: "backend-snapshot", VolumeSnapshotRef: &labv1alpha1.TeamResourceReference{Name: "backend-snapshot", UID: "backend-snapshot-uid"},
+			VolumeSnapshotContentRef: &labv1alpha1.TeamResourceReference{Name: "backend-content", UID: "backend-content-uid"},
+		}}
 		c.Status.Teams = []labv1alpha1.ProblemChallengeTeamStatus{{ID: "a", BundlePVCRef: &labv1alpha1.TeamResourceReference{Name: "team-bundle", UID: "team-bundle-uid"}}}
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 		actual := &labv1alpha1.ProblemChallenge{}

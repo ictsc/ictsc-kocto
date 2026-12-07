@@ -205,14 +205,14 @@ func (f *challengeFixture) finishClone(id string) *virtv1.VirtualMachine {
 	Expect(f.client.Create(ctx, vm)).To(Succeed())
 	sourcePVC := &corev1.PersistentVolumeClaim{}
 	Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.disk()), sourcePVC)).To(Succeed())
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: "default"}, Spec: *sourcePVC.Spec.DeepCopy(), Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Annotations: map[string]string{restoreNameAnnotation: "tmp-restore-" + string(clone.UID), lastRestoreAnnotation: "tmp-restore-" + string(clone.UID) + "-test"}, Namespace: "default"}, Spec: *sourcePVC.Spec.DeepCopy(), Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
 	pvc.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "saved-volume"}
 	pvc.Spec.VolumeName = "team-pv-" + id
 	Expect(f.client.Create(ctx, pvc)).To(Succeed())
 	if f.problem.Status.BundleRef != nil {
 		bundleSource := &corev1.PersistentVolumeClaim{}
 		Expect(f.client.Get(ctx, types.NamespacedName{Name: problemBundleName(f.problem), Namespace: "default"}, bundleSource)).To(Succeed())
-		bundlePVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: vmName + "-bundle", Namespace: "default"}, Spec: *bundleSource.Spec.DeepCopy(), Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
+		bundlePVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: vmName + "-bundle", Annotations: map[string]string{restoreNameAnnotation: "tmp-restore-" + string(clone.UID), lastRestoreAnnotation: "tmp-restore-" + string(clone.UID) + "-test"}, Namespace: "default"}, Spec: *bundleSource.Spec.DeepCopy(), Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
 		bundlePVC.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "saved-bundle-volume"}
 		bundlePVC.Spec.VolumeName = "team-bundle-pv-" + id
 		Expect(f.client.Create(ctx, bundlePVC)).To(Succeed())
@@ -349,6 +349,51 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Reason).To(Equal("ResourceConflict"))
 		Expect(apierrors.IsNotFound(f.client.Get(ctx, types.NamespacedName{Name: challengeSnapshotName(f.challenge), Namespace: "default"}, &snapshotv1.VirtualMachineSnapshot{}))).To(BeTrue())
 	})
+	It("rechecks the author disk layout after acquiring the lock", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.reconcileChallenge()
+		f.reconcile()
+		vm := f.vm()
+		vm.Spec.Template.Spec.Domain.Devices.Disks[1].Disk.ReadOnly = false
+		Expect(f.client.Update(ctx, vm)).To(Succeed())
+
+		f.reconcileChallenge()
+
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Message).To(Equal("Author VM volumes changed while locked"))
+		key := types.NamespacedName{Name: challengeSnapshotName(f.challenge), Namespace: f.challenge.Namespace}
+		Expect(f.client.Get(ctx, key, &snapshotv1.VirtualMachineSnapshot{})).To(MatchError(apierrors.IsNotFound, "snapshot absent"))
+	})
+	It("reports the missing bundle when only the root backup was captured", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.quiesce()
+		f.finishSnapshot()
+		content := &snapshotv1.VirtualMachineSnapshotContent{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: f.challenge.Status.SnapshotRef.ContentRef.Name, Namespace: f.challenge.Namespace}, content)).To(Succeed())
+		content.Spec.VolumeBackups = content.Spec.VolumeBackups[:1]
+		Expect(f.client.Update(ctx, content)).To(Succeed())
+
+		f.reconcileChallenge()
+
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Reason).To(Equal("BundleDiskExcluded"))
+	})
+	It("diagnoses a replacement Problem before checking its bundle", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.reconcileChallenge()
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		// The fake client does not run the Problem's finalization controller.
+		f.problem.Finalizers = nil
+		Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+		Expect(f.client.Delete(ctx, f.problem)).To(Succeed())
+		replacement := &labv1alpha1.Problem{ObjectMeta: metav1.ObjectMeta{Name: f.problem.Name, Namespace: f.problem.Namespace}, Spec: f.problem.Spec}
+		Expect(f.client.Create(ctx, replacement)).To(Succeed())
+
+		f.reconcileChallenge()
+
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Message).To(Equal("Problem identity or generation changed"))
+	})
 	It("rejects a snapshot whose saved bundle disk is writable", func() {
 		f := newChallengeFixture()
 		f.enableBundle()
@@ -361,6 +406,14 @@ var _ = Describe("Challenge lifecycle", func() {
 		f.reconcileChallenge()
 		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Reason).To(Equal("ResourceConflict"))
 		Expect(f.starts).To(BeEmpty())
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 12 {
+			f.reconcileChallenge()
+		}
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
 	})
 	It("rejects a snapshot with a read-only host-side bundle PVC mount", func() {
 		f := newChallengeFixture()
@@ -426,6 +479,24 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Failed").Reason).To(Equal("ResourceConflict"))
 		Expect(f.starts).To(BeEmpty())
 	})
+	It("records the adopted root PVC even when the bundle PVC is missing", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.quiesce()
+		f.finishSnapshot()
+		vm := f.finishClone("a")
+		key := types.NamespacedName{Name: vm.Name + "-bundle", Namespace: vm.Namespace}
+		bundle := &corev1.PersistentVolumeClaim{}
+		Expect(f.client.Get(ctx, key, bundle)).To(Succeed())
+		Expect(f.client.Delete(ctx, bundle)).To(Succeed())
+
+		f.reconcileChallenge()
+
+		team := f.challenge.Status.Teams[0]
+		Expect(apiMeta.FindStatusCondition(team.Conditions, "Failed").Reason).To(Equal("DiskMissing"))
+		Expect(team.PVCRef).NotTo(BeNil())
+		Expect(team.BundlePVCRef).To(BeNil())
+	})
 	It("rejects a team bundle restored from an unrelated snapshot", func() {
 		f := newChallengeFixture()
 		f.enableBundle()
@@ -484,6 +555,115 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(apierrors.IsNotFound(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{}))).To(BeTrue())
 		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(bundleSource), bundleSource)).To(Succeed())
 	})
+	It("cleans up Retain and extra backend snapshots and waits for CSI finalizers", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.quiesce()
+		f.finishSnapshot()
+		namespace := f.challenge.Namespace
+		content := &snapshotv1.VirtualMachineSnapshotContent{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: f.challenge.Status.SnapshotRef.ContentRef.Name, Namespace: namespace}, content)).To(Succeed())
+		backend := &csiv1.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend-state", Namespace: namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(content, snapshotv1.SchemeGroupVersion.WithKind("VirtualMachineSnapshotContent"))}},
+			Spec:       csiv1.VolumeSnapshotSpec{Source: csiv1.VolumeSnapshotSource{PersistentVolumeClaimName: ptr.To("backend-pvc")}},
+		}
+		Expect(f.client.Create(ctx, backend)).To(Succeed())
+		content.Spec.VolumeBackups = append(content.Spec.VolumeBackups, snapshotv1.VolumeBackup{
+			VolumeName: "backend", PersistentVolumeClaim: snapshotv1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backend-pvc", UID: "backend-uid"}}, VolumeSnapshotName: &backend.Name,
+		})
+		Expect(f.client.Update(ctx, content)).To(Succeed())
+		// Both snapshot controllers may create their content before setting the parent status.
+		s := f.snapshot()
+		s.Status = nil
+		Expect(f.client.Status().Update(ctx, s)).To(Succeed())
+		storage := &csiv1.VolumeSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: "snapcontent-" + string(backend.UID), Finalizers: []string{"test-backend-cleanup"}},
+			Spec: csiv1.VolumeSnapshotContentSpec{
+				VolumeSnapshotRef: corev1.ObjectReference{Name: backend.Name, UID: backend.UID, Namespace: namespace},
+				DeletionPolicy:    csiv1.VolumeSnapshotContentRetain, Driver: "test.csi",
+				Source: csiv1.VolumeSnapshotContentSource{VolumeHandle: ptr.To("backend-handle")},
+			},
+		}
+		Expect(f.client.Create(ctx, storage)).To(Succeed())
+		bundle := &csiv1.VolumeSnapshotContent{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: "saved-bundle-storage"}, bundle)).To(Succeed())
+		bundle.Spec.DeletionPolicy = csiv1.VolumeSnapshotContentRetain
+		Expect(f.client.Update(ctx, bundle)).To(Succeed())
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 12 {
+			f.reconcileChallenge()
+		}
+
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(bundle), bundle)).To(MatchError(apierrors.IsNotFound, "bundle content removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(storage), storage)).To(Succeed())
+		Expect(storage.Spec.DeletionPolicy).To(Equal(csiv1.VolumeSnapshotContentDelete))
+		Expect(storage.Annotations).To(HaveKey(csiSnapshotBeingDeletedAnnotation))
+		Expect(storage.DeletionTimestamp.IsZero()).To(BeFalse())
+		Expect(f.challenge.Status.SnapshotRef.AdditionalDisks).To(HaveLen(1))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
+
+		storage.Finalizers = nil
+		Expect(f.client.Update(ctx, storage)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
+	})
+	It("continues deleting other team VMs when a recorded PVC is replaced", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.bootTeams()
+		a, b := f.challenge.Status.Teams[0], f.challenge.Status.Teams[1]
+		pvc := &corev1.PersistentVolumeClaim{}
+		key := types.NamespacedName{Name: a.BundlePVCRef.Name, Namespace: f.challenge.Namespace}
+		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
+		Expect(f.client.Delete(ctx, pvc)).To(Succeed())
+		pvc.ResourceVersion = ""
+		pvc.OwnerReferences = nil
+		pvc.Annotations = nil
+		Expect(f.client.Create(ctx, pvc)).To(Succeed())
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: a.VMRef.Name, Namespace: key.Namespace}, &virtv1.VirtualMachine{})).To(Succeed())
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: b.VMRef.Name, Namespace: key.Namespace}, &virtv1.VirtualMachine{})).To(MatchError(apierrors.IsNotFound, "other team VM removed"))
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("ResourceConflict"))
+		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
+		Expect(pvc.OwnerReferences).To(BeEmpty())
+	})
+	DescribeTable("leaves a same-snapshot PVC without restore provenance untouched",
+		func(createClone bool) {
+			f := newChallengeFixture()
+			bundle := f.enableBundle()
+			f.quiesce()
+			cloneName, vmName, _ := challengeTeamNames(f.challenge, "a")
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: vmName + "-bundle", Namespace: f.challenge.Namespace}, Spec: *bundle.Spec.DeepCopy()}
+			pvc.Spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: ptr.To("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: "saved-bundle-volume"}
+			if createClone {
+				f.finishSnapshot()
+			}
+			Expect(f.client.Create(ctx, pvc)).To(Succeed())
+			if !createClone {
+				f.finishSnapshot()
+				Expect(f.client.Get(ctx, types.NamespacedName{Name: cloneName, Namespace: f.challenge.Namespace}, &clonev1.VirtualMachineClone{})).To(MatchError(apierrors.IsNotFound, "clone absent"))
+			}
+			Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+			for range 12 {
+				f.reconcileChallenge()
+			}
+
+			Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+			Expect(f.client.Get(ctx, client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+			Expect(pvc.OwnerReferences).To(BeEmpty())
+		},
+		Entry("before Clone creation", false),
+		Entry("after Clone creation", true),
+	)
 	It("captures bundle snapshot children during cleanup even if the root snapshot is already gone", func() {
 		f := newChallengeFixture()
 		f.enableBundle()

@@ -34,6 +34,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
+const (
+	lastRestoreAnnotation = "restore.kubevirt.io/lastRestoreUID"
+	restoreNameAnnotation = "restore.kubevirt.io/name"
+)
+
+func restoredByClone(object client.Object, clone *labv1alpha1.TeamResourceReference) bool {
+	if clone == nil || clone.UID == "" {
+		return false
+	}
+	prefix := "tmp-restore-" + string(clone.UID) + "-"
+	value := object.GetAnnotations()[lastRestoreAnnotation]
+	return strings.HasPrefix(value, prefix) && len(value) > len(prefix)
+}
+
+func pvcRestoredByClone(pvc *corev1.PersistentVolumeClaim, clone *labv1alpha1.TeamResourceReference) bool {
+	name := pvc.Annotations[restoreNameAnnotation]
+	return restoredByClone(pvc, clone) && name == "tmp-restore-"+string(clone.UID)
+}
+
 func failTeam(c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, reason, message string) {
 	teamCondition(c, team, "Failed", true, reason, message)
 	teamCondition(c, team, "Ready", false, reason, message)
@@ -148,8 +167,7 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 	initialAdoption := !ownedByChallenge(vm, c)
 	if initialAdoption {
 		// Restoreは元VMのownerを取り除く。Clone UIDを含む復元済み注記と独立PVCの由来で確認する。
-		prefix := "tmp-restore-" + string(clone.UID) + "-"
-		if len(vm.OwnerReferences) != 0 || clone.UID == "" || !strings.HasPrefix(vm.Annotations["restore.kubevirt.io/lastRestoreUID"], prefix) || len(vm.Annotations["restore.kubevirt.io/lastRestoreUID"]) <= len(prefix) {
+		if len(vm.OwnerReferences) != 0 || !restoredByClone(vm, team.CloneRef) {
 			failTeam(c, team, "ResourceConflict", "Cannot prove the unowned VM was created by this clone")
 			return nil
 		}
@@ -202,6 +220,7 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 		}
 		return err
 	}
+	team.PVCRef = resourceRef(pvc)
 	var bundlePVC *corev1.PersistentVolumeClaim
 	if hasBundle {
 		bundlePVC = &corev1.PersistentVolumeClaim{}
@@ -236,7 +255,6 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 			return err
 		}
 	}
-	team.PVCRef = resourceRef(pvc)
 	// VMやPVCの参照を先に保存し、初回起動後の消失を新規展開として扱わない。
 	if err := r.saveChallenge(ctx, c); err != nil {
 		return err
@@ -260,6 +278,9 @@ func (r *ProblemChallengeReconciler) adoptTeamDisk(ctx context.Context, c *labv1
 	if disk == "bundle" {
 		pvcName = vmName + "-bundle"
 		ref = team.BundlePVCRef
+	}
+	if !ownedByChallenge(pvc, c) && !pvcRestoredByClone(pvc, team.CloneRef) {
+		return resourceFailure("ResourceConflict", "Cannot prove the PVC was created by this team's restore")
 	}
 	snapshotName, sourcePVC, err := r.diskSnapshot(ctx, c, disk)
 	if err != nil {

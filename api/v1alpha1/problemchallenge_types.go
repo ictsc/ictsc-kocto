@@ -175,6 +175,22 @@ type ChallengeSnapshotReference struct {
 	BundleVolumeSnapshotRef *TeamResourceReference `json:"bundleVolumeSnapshotRef,omitempty"`
 	// +optional
 	BundleVolumeSnapshotContentRef *TeamResourceReference `json:"bundleVolumeSnapshotContentRef,omitempty"`
+
+	// AdditionalDisks tracks owned snapshots such as KubeVirt backend storage during cleanup.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	AdditionalDisks []ChallengeDiskSnapshotReference `json:"additionalDisks,omitempty"`
+}
+
+// ChallengeDiskSnapshotReference tracks a CSI snapshot and its cluster-scoped content.
+type ChallengeDiskSnapshotReference struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// +optional
+	VolumeSnapshotRef *TeamResourceReference `json:"volumeSnapshotRef,omitempty"`
+	// +optional
+	VolumeSnapshotContentRef *TeamResourceReference `json:"volumeSnapshotContentRef,omitempty"`
 }
 
 // ProblemChallengeTeamStatusは、各チームの問題環境の状態を表します。

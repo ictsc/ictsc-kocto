@@ -70,6 +70,7 @@ type ProblemChallengeReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods;nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots;volumesnapshotcontents,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=patch
 
 func (r *ProblemChallengeReconciler) reader() client.Reader {
 	if r.APIReader != nil {
@@ -206,6 +207,14 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 		result, e := r.waitChallenge(ctx, c, "ProblemNotFound", "Waiting for the referenced Problem", false)
 		return nil, false, result, e
 	}
+	if c.Status.SourceProblem != nil && (c.Status.SourceProblem.UID != p.UID || c.Status.SourceProblem.Generation != p.Generation) {
+		result, e := r.failChallenge(ctx, c, "SourceProblemChanged", "Problem identity or generation changed")
+		return nil, false, result, e
+	}
+	if c.Status.SourceProblem != nil && c.Status.SourceProblem.DiskPVCUID != "" && (p.Status.DiskRef == nil || c.Status.SourceProblem.DiskPVCUID != p.Status.DiskRef.PVCUID) {
+		result, e := r.failChallenge(ctx, c, "SourceProblemChanged", "Author disk PVC identity changed")
+		return nil, false, result, e
+	}
 	if c.Status.SourceProblem != nil {
 		var bundleUID types.UID
 		var bundleHash string
@@ -217,14 +226,6 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 			result, e := r.failChallenge(ctx, c, "SourceProblemChanged", "Author bundle PVC identity changed")
 			return nil, false, result, e
 		}
-	}
-	if c.Status.SourceProblem != nil && (c.Status.SourceProblem.UID != p.UID || c.Status.SourceProblem.Generation != p.Generation) {
-		result, e := r.failChallenge(ctx, c, "SourceProblemChanged", "Problem identity or generation changed")
-		return nil, false, result, e
-	}
-	if c.Status.SourceProblem != nil && c.Status.SourceProblem.DiskPVCUID != "" && (p.Status.DiskRef == nil || c.Status.SourceProblem.DiskPVCUID != p.Status.DiskRef.PVCUID) {
-		result, e := r.failChallenge(ctx, c, "SourceProblemChanged", "Author disk PVC identity changed")
-		return nil, false, result, e
 	}
 	if lock := p.Status.ActiveChallenge; lock != nil && lock.UID != c.UID {
 		challengeCondition(c, "Accepted", false, "ProblemLocked", "Another Challenge owns the lock; recreate this Challenge to retry")

@@ -167,6 +167,53 @@ spec:
               snapshotRef:
                 description: SnapshotRefは、出題元のProblemのスナップショットを示します。
                 properties:
+                  additionalDisks:
+                    description: AdditionalDisks tracks owned snapshots such as KubeVirt
+                      backend storage during cleanup.
+                    items:
+                      description: ChallengeDiskSnapshotReference tracks a CSI snapshot
+                        and its cluster-scoped content.
+                      properties:
+                        name:
+                          minLength: 1
+                          type: string
+                        volumeSnapshotContentRef:
+                          description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
+                          properties:
+                            name:
+                              description: Nameは、参照するリソースの名前を記録します。
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: UIDは、参照するリソースのUIDを記録します。
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          - uid
+                          type: object
+                        volumeSnapshotRef:
+                          description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
+                          properties:
+                            name:
+                              description: Nameは、参照するリソースの名前を記録します。
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: UIDは、参照するリソースのUIDを記録します。
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          - uid
+                          type: object
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                   bundleVolumeSnapshotContentRef:
                     description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
                     properties:

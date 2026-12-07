@@ -127,6 +127,10 @@ func (r *ProblemChallengeReconciler) ensureSnapshot(ctx context.Context, c *labv
 			result, e := r.waitChallenge(ctx, c, reason, "Waiting for the locked author VM to stop", true)
 			return nil, false, result, e
 		}
+		if !problemVolumesMatch(p, vm) {
+			result, e := r.failSnapshot(ctx, c, "ResourceConflict", "Author VM volumes changed while locked")
+			return nil, false, result, e
+		}
 		s = challengeSnapshot(c, vm.Name)
 		if err := r.Create(ctx, s); err != nil {
 			return nil, false, ctrl.Result{}, err
@@ -151,7 +155,7 @@ func (r *ProblemChallengeReconciler) ensureSnapshot(ctx context.Context, c *labv
 		result, e := r.failSnapshot(ctx, c, "SnapshotFailed", "Snapshot creation failed; keep the author lock")
 		return nil, false, result, e
 	}
-	content, volume, err := r.recordSnapshotChildren(ctx, c, s, false)
+	content, disksReady, err := r.recordSnapshotChildren(ctx, c, s, p)
 	if err != nil {
 		if failure, ok := err.(*challengeResourceError); ok {
 			result, e := r.failSnapshot(ctx, c, failure.reason, failure.message)
@@ -175,18 +179,7 @@ func (r *ProblemChallengeReconciler) ensureSnapshot(ctx context.Context, c *labv
 			return nil, false, result, e
 		}
 	}
-	ready = ready && content != nil && content.Status != nil && content.Status.ReadyToUse != nil && *content.Status.ReadyToUse && volume != nil && volume.Status != nil && volume.Status.ReadyToUse != nil && *volume.Status.ReadyToUse && c.Status.SnapshotRef.VolumeSnapshotContentRef != nil
-	if c.Status.SourceProblem.BundlePVCUID != "" {
-		ref := c.Status.SnapshotRef.BundleVolumeSnapshotRef
-		ready = ready && ref != nil && c.Status.SnapshotRef.BundleVolumeSnapshotContentRef != nil
-		if ref != nil {
-			bundle := &csiv1.VolumeSnapshot{}
-			if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: c.Namespace}, bundle); err != nil {
-				return nil, false, ctrl.Result{}, err
-			}
-			ready = ready && bundle.UID == ref.UID && bundle.Status != nil && bundle.Status.ReadyToUse != nil && *bundle.Status.ReadyToUse
-		}
-	}
+	ready = ready && disksReady && content != nil && content.Status != nil && content.Status.ReadyToUse != nil && *content.Status.ReadyToUse
 	if !ready {
 		challengeCondition(c, "SnapshotReady", false, "SnapshotPending", "Waiting for required disk snapshots")
 		result, e := r.waitChallenge(ctx, c, "SnapshotPending", "Waiting for required disk snapshots", false)
@@ -200,136 +193,157 @@ func (r *ProblemChallengeReconciler) ensureSnapshot(ctx context.Context, c *labv
 }
 
 // 削除前に各階層のUIDを保存する。途中で親が消えてもCSI側の削除完了まで追跡できるようにする。
-func (r *ProblemChallengeReconciler) recordSnapshotChildren(ctx context.Context, c *labv1alpha1.ProblemChallenge, s *snapshotv1.VirtualMachineSnapshot, deleting bool) (*snapshotv1.VirtualMachineSnapshotContent, *csiv1.VolumeSnapshot, error) {
+func (r *ProblemChallengeReconciler) recordSnapshotChildren(ctx context.Context, c *labv1alpha1.ProblemChallenge, s *snapshotv1.VirtualMachineSnapshot, p *labv1alpha1.Problem) (*snapshotv1.VirtualMachineSnapshotContent, bool, error) {
+	deleting := p == nil
 	ref := c.Status.SnapshotRef
-	if s.Status == nil || s.Status.VirtualMachineSnapshotContentName == nil {
-		return nil, nil, nil
+	contentName := challengeSnapshotContentName(s.UID)
+	if s.Status != nil && s.Status.VirtualMachineSnapshotContentName != nil {
+		contentName = *s.Status.VirtualMachineSnapshotContentName
+	} else if !deleting {
+		return nil, false, nil
 	}
 	content := &snapshotv1.VirtualMachineSnapshotContent{}
-	key := types.NamespacedName{Name: *s.Status.VirtualMachineSnapshotContentName, Namespace: c.Namespace}
+	key := types.NamespacedName{Name: contentName, Namespace: c.Namespace}
 	if err := r.reader().Get(ctx, key, content); err != nil {
 		if apierrors.IsNotFound(err) && (ref.ContentRef == nil || deleting) {
-			return nil, nil, nil
+			return nil, false, nil
 		}
 		if apierrors.IsNotFound(err) {
-			return nil, nil, resourceFailure("SnapshotContentMissing", "Recorded snapshot content is missing")
+			return nil, false, resourceFailure("SnapshotContentMissing", "Recorded snapshot content is missing")
 		}
-		return nil, nil, err
+		return nil, false, err
 	}
 	if content.Name != challengeSnapshotContentName(s.UID) || content.Spec.VirtualMachineSnapshotName == nil || *content.Spec.VirtualMachineSnapshotName != s.Name {
-		return nil, nil, resourceFailure("ResourceConflict", "Snapshot content ownership does not match")
+		return nil, false, resourceFailure("ResourceConflict", "Snapshot content ownership does not match")
 	}
 	if err := rememberRef(&ref.ContentRef, content); err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
 	problem := &labv1alpha1.Problem{ObjectMeta: metav1.ObjectMeta{UID: c.Status.SourceProblem.UID}}
-	_, sourceDisk := problemResourceNames(problem)
-	expected := map[string]struct {
+	sourceVM := content.Spec.Source.VirtualMachine
+	if sourceVM == nil || !hasOwner(sourceVM, "Problem", problem.UID) {
+		return nil, false, resourceFailure("ResourceConflict", "Snapshot content has an unexpected source VM")
+	}
+	if !deleting && !problemVolumesMatch(p, &virtv1.VirtualMachine{Spec: sourceVM.Spec}) {
+		return nil, false, resourceFailure("ResourceConflict", "Snapshot source VM volumes or disks do not match")
+	}
+
+	_, rootName := problemResourceNames(problem)
+	type disk struct {
 		name       string
-		uid        types.UID
+		pvcUID     types.UID
 		volumeRef  **labv1alpha1.TeamResourceReference
 		storageRef **labv1alpha1.TeamResourceReference
-	}{"root": {sourceDisk, c.Status.SourceProblem.DiskPVCUID, &ref.VolumeSnapshotRef, &ref.VolumeSnapshotContentRef}}
-	if c.Status.SourceProblem.BundlePVCUID != "" {
-		expected["bundle"] = struct {
-			name       string
-			uid        types.UID
-			volumeRef  **labv1alpha1.TeamResourceReference
-			storageRef **labv1alpha1.TeamResourceReference
-		}{problemBundleName(problem), c.Status.SourceProblem.BundlePVCUID, &ref.BundleVolumeSnapshotRef, &ref.BundleVolumeSnapshotContentRef}
 	}
-	sourceVM := content.Spec.Source.VirtualMachine
-	if sourceVM == nil || !hasOwner(sourceVM, "Problem", c.Status.SourceProblem.UID) || sourceVM.Spec.Template == nil || len(sourceVM.Spec.Template.Spec.Volumes) != len(expected) {
-		return nil, nil, resourceFailure("ResourceConflict", "Snapshot content has an unexpected source VM")
+	disks := map[string]disk{
+		"root": {rootName, c.Status.SourceProblem.DiskPVCUID, &ref.VolumeSnapshotRef, &ref.VolumeSnapshotContentRef},
+	}
+	if c.Status.SourceProblem.BundlePVCUID != "" {
+		disks["bundle"] = disk{problemBundleName(problem), c.Status.SourceProblem.BundlePVCUID, &ref.BundleVolumeSnapshotRef, &ref.BundleVolumeSnapshotContentRef}
 	}
 	seen := map[string]bool{}
-	for _, volume := range sourceVM.Spec.Template.Spec.Volumes {
-		want, ok := expected[volume.Name]
-		if !ok || seen[volume.Name] || volume.PersistentVolumeClaim == nil || volume.PersistentVolumeClaim.ClaimName != want.name {
-			return nil, nil, resourceFailure("ResourceConflict", "Snapshot source VM volumes do not match")
-		}
-		// KubeVirt must be able to prepare a Filesystem PVC before presenting
-		// the virtual bundle disk read-only to the guest.
-		if volume.Name == "bundle" && volume.PersistentVolumeClaim.ReadOnly {
-			return nil, nil, resourceFailure("ResourceConflict", "Snapshot source bundle PVC mount is read-only")
-		}
-		seen[volume.Name] = true
-	}
-	if _, ok := expected["bundle"]; ok {
-		if len(sourceVM.Spec.Template.Spec.Domain.Devices.Disks) != 2 {
-			return nil, nil, resourceFailure("ResourceConflict", "Snapshot source has unexpected disks")
-		}
-		readOnly := false
-		for _, disk := range sourceVM.Spec.Template.Spec.Domain.Devices.Disks {
-			if disk.Name == "bundle" && disk.Disk != nil && disk.Disk.ReadOnly {
-				readOnly = true
+	ready := true
+	for _, backup := range content.Spec.VolumeBackups {
+		want, known := disks[backup.VolumeName]
+		if !deleting {
+			if !known || seen[backup.VolumeName] || backup.PersistentVolumeClaim.Name != want.name || backup.PersistentVolumeClaim.UID != want.pvcUID {
+				return nil, false, resourceFailure("ResourceConflict", "Snapshot backup origin does not match the source PVC")
 			}
 		}
-		if !readOnly {
-			return nil, nil, resourceFailure("ResourceConflict", "Snapshot source bundle disk is not read-only")
-		}
-	}
-	if !deleting && len(content.Spec.VolumeBackups) != len(expected) {
-		return nil, nil, resourceFailure("RootDiskExcluded", "Snapshot content does not contain all required disks")
-	}
-	seen = map[string]bool{}
-	var rootVolume *csiv1.VolumeSnapshot
-	for _, backup := range content.Spec.VolumeBackups {
-		want, ok := expected[backup.VolumeName]
-		if !ok || seen[backup.VolumeName] || backup.PersistentVolumeClaim.Name != want.name || backup.PersistentVolumeClaim.UID != want.uid {
-			return nil, nil, resourceFailure("ResourceConflict", "Snapshot backup origin does not match the source PVC")
-		}
-		seen[backup.VolumeName] = true
 		if backup.VolumeSnapshotName == nil {
 			if !deleting && *want.volumeRef != nil {
-				return nil, nil, resourceFailure("ResourceConflict", "Recorded volume snapshot was removed from the snapshot content")
+				return nil, false, resourceFailure("ResourceConflict", "Recorded volume snapshot was removed from the snapshot content")
 			}
 			continue
 		}
-		volume := &csiv1.VolumeSnapshot{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Name: *backup.VolumeSnapshotName, Namespace: c.Namespace}, volume); err != nil {
-			if apierrors.IsNotFound(err) && (*want.volumeRef == nil || deleting) {
-				continue
+		name := *backup.VolumeSnapshotName
+		// Cleanup follows owned snapshots even when the saved VM or its backups
+		// were unsuitable for restoring a team.
+		if deleting && (!known || seen[backup.VolumeName] || (*want.volumeRef != nil && (*want.volumeRef).Name != name)) {
+			var extra *labv1alpha1.ChallengeDiskSnapshotReference
+			for i := range ref.AdditionalDisks {
+				if ref.AdditionalDisks[i].Name == name {
+					extra = &ref.AdditionalDisks[i]
+					break
+				}
 			}
-			if apierrors.IsNotFound(err) {
-				return nil, nil, resourceFailure("VolumeSnapshotMissing", "Recorded volume snapshot is missing")
+			if extra == nil {
+				ref.AdditionalDisks = append(ref.AdditionalDisks, labv1alpha1.ChallengeDiskSnapshotReference{Name: name})
+				extra = &ref.AdditionalDisks[len(ref.AdditionalDisks)-1]
 			}
-			return nil, nil, err
+			want.volumeRef, want.storageRef = &extra.VolumeSnapshotRef, &extra.VolumeSnapshotContentRef
 		}
-		if !hasOwner(volume, "VirtualMachineSnapshotContent", content.UID) || volume.Spec.Source.PersistentVolumeClaimName == nil || *volume.Spec.Source.PersistentVolumeClaimName != want.name {
-			return nil, nil, resourceFailure("ResourceConflict", "CSI snapshot does not reference the source disk")
+		seen[backup.VolumeName] = true
+		diskReady, err := r.recordDiskSnapshot(ctx, content, name, backup.PersistentVolumeClaim.Name, want.volumeRef, want.storageRef, deleting)
+		if err != nil {
+			return nil, false, err
 		}
-		if err := rememberRef(want.volumeRef, volume); err != nil {
-			return nil, nil, err
+		ready = ready && diskReady
+	}
+	if !deleting {
+		if !seen["root"] {
+			return nil, false, resourceFailure("RootDiskExcluded", "Snapshot content does not contain the root disk")
 		}
-		if backup.VolumeName == "root" {
-			rootVolume = volume
-		}
-		if volume.Status == nil || volume.Status.BoundVolumeSnapshotContentName == nil {
-			if !deleting && *want.storageRef != nil {
-				return nil, nil, resourceFailure("ResourceConflict", "Recorded CSI snapshot binding is missing")
-			}
-			continue
-		}
-		storage := &csiv1.VolumeSnapshotContent{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Name: *volume.Status.BoundVolumeSnapshotContentName}, storage); err != nil {
-			if apierrors.IsNotFound(err) && (*want.storageRef == nil || deleting) {
-				continue
-			}
-			if apierrors.IsNotFound(err) {
-				return nil, nil, resourceFailure("VolumeSnapshotContentMissing", "Recorded CSI snapshot content is missing")
-			}
-			return nil, nil, err
-		}
-		source := storage.Spec.VolumeSnapshotRef
-		if source.UID != volume.UID || source.Name != volume.Name || source.Namespace != volume.Namespace || storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentDelete {
-			return nil, nil, resourceFailure("ResourceConflict", "CSI snapshot binding or deletion policy does not match")
-		}
-		if err := rememberRef(want.storageRef, storage); err != nil {
-			return nil, nil, err
+		if _, hasBundle := disks["bundle"]; hasBundle && !seen["bundle"] {
+			return nil, false, resourceFailure("BundleDiskExcluded", "Snapshot content does not contain the bundle disk")
 		}
 	}
-	return content, rootVolume, nil
+	return content, ready, nil
+}
+
+func (r *ProblemChallengeReconciler) recordDiskSnapshot(ctx context.Context, content *snapshotv1.VirtualMachineSnapshotContent, name, pvcName string, volumeRef, storageRef **labv1alpha1.TeamResourceReference, deleting bool) (bool, error) {
+	volume := &csiv1.VolumeSnapshot{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: content.Namespace}, volume); err != nil {
+		if apierrors.IsNotFound(err) {
+			if *volumeRef == nil || deleting {
+				return false, nil
+			}
+			return false, resourceFailure("VolumeSnapshotMissing", "Recorded volume snapshot is missing")
+		}
+		return false, err
+	}
+	if !hasOwner(volume, "VirtualMachineSnapshotContent", content.UID) || volume.Spec.Source.PersistentVolumeClaimName == nil || *volume.Spec.Source.PersistentVolumeClaimName != pvcName {
+		return false, resourceFailure("ResourceConflict", "CSI snapshot does not reference the source disk")
+	}
+	if err := rememberRef(volumeRef, volume); err != nil {
+		return false, err
+	}
+
+	var storageName string
+	if volume.Status != nil && volume.Status.BoundVolumeSnapshotContentName != nil {
+		storageName = *volume.Status.BoundVolumeSnapshotContentName
+	} else if deleting {
+		// CSI creates dynamic content before publishing the binding on the snapshot.
+		storageName = "snapcontent-" + string(volume.UID)
+		if *storageRef != nil {
+			storageName = (*storageRef).Name
+		}
+	} else if *storageRef != nil {
+		return false, resourceFailure("ResourceConflict", "Recorded CSI snapshot binding is missing")
+	} else {
+		return false, nil
+	}
+	storage := &csiv1.VolumeSnapshotContent{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: storageName}, storage); err != nil {
+		if apierrors.IsNotFound(err) {
+			if *storageRef == nil || deleting {
+				return false, nil
+			}
+			return false, resourceFailure("VolumeSnapshotContentMissing", "Recorded CSI snapshot content is missing")
+		}
+		return false, err
+	}
+	source := storage.Spec.VolumeSnapshotRef
+	if source.UID != volume.UID || source.Name != volume.Name || source.Namespace != volume.Namespace || storage.Spec.Source.VolumeHandle == nil {
+		return false, resourceFailure("ResourceConflict", "CSI snapshot binding does not match")
+	}
+	if err := rememberRef(storageRef, storage); err != nil {
+		return false, err
+	}
+	if !deleting && storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentDelete {
+		return false, resourceFailure("SnapshotDeletionPolicyRetain", "CSI snapshot content requires deletionPolicy Delete")
+	}
+	return volume.DeletionTimestamp.IsZero() && storage.DeletionTimestamp.IsZero() && volume.Status != nil && volume.Status.ReadyToUse != nil && *volume.Status.ReadyToUse, nil
 }
 
 // 復元PVCの由来とストレージ設定を照合するため、Snapshotに保存された元PVCを返す。
