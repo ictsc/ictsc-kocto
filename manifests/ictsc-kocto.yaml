@@ -1369,11 +1369,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:09c050b847a0d9d4c0819ba2a2846018b6b809e886c323a6644a0d775a1b45dc
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:eb08519c51b258a4251208db6c72013454f2583513c66910dc35ff3d7e2cf87f
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:bbf8e7cebebfdc31d8dbbc25444f2417dc677347
+        image: ghcr.io/ictsc/ictsc-kocto:bb6b11a1c29372007dcdee73d72c3306920b8e01
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
