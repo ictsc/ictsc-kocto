@@ -314,7 +314,7 @@ func (r *ProblemChallengeReconciler) recordDiskSnapshot(ctx context.Context, con
 		storageName = *volume.Status.BoundVolumeSnapshotContentName
 	} else if deleting {
 		// CSI creates dynamic content before publishing the binding on the snapshot.
-		storageName = "snapcontent-" + string(volume.UID)
+		storageName = dynamicCSIContentName(volume.UID)
 		if *storageRef != nil {
 			storageName = (*storageRef).Name
 		}
@@ -333,8 +333,7 @@ func (r *ProblemChallengeReconciler) recordDiskSnapshot(ctx context.Context, con
 		}
 		return false, err
 	}
-	source := storage.Spec.VolumeSnapshotRef
-	if source.UID != volume.UID || source.Name != volume.Name || source.Namespace != volume.Namespace || storage.Spec.Source.VolumeHandle == nil {
+	if !csiSnapshotBindingMatches(storage, volume.Namespace, *volumeRef) {
 		return false, resourceFailure("ResourceConflict", "CSI snapshot binding does not match")
 	}
 	if err := rememberRef(storageRef, storage); err != nil {
@@ -344,6 +343,15 @@ func (r *ProblemChallengeReconciler) recordDiskSnapshot(ctx context.Context, con
 		return false, resourceFailure("SnapshotDeletionPolicyRetain", "CSI snapshot content requires deletionPolicy Delete")
 	}
 	return volume.DeletionTimestamp.IsZero() && storage.DeletionTimestamp.IsZero() && volume.Status != nil && volume.Status.ReadyToUse != nil && *volume.Status.ReadyToUse, nil
+}
+
+func dynamicCSIContentName(uid types.UID) string {
+	return "snapcontent-" + string(uid)
+}
+
+func csiSnapshotBindingMatches(storage *csiv1.VolumeSnapshotContent, namespace string, volumeRef *labv1alpha1.TeamResourceReference) bool {
+	source := storage.Spec.VolumeSnapshotRef
+	return source.UID == volumeRef.UID && source.Name == volumeRef.Name && source.Namespace == namespace && storage.Spec.Source.VolumeHandle != nil
 }
 
 // 復元PVCの由来とストレージ設定を照合するため、Snapshotに保存された元PVCを返す。

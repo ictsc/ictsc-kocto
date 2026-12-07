@@ -24,6 +24,7 @@ import (
 	csiv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clonev1 "kubevirt.io/api/clone/v1beta1"
@@ -41,7 +42,10 @@ func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *lab
 	if !controllerutil.ContainsFinalizer(c, challengeCleanupFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	challengeCondition(c, "Deleting", true, "CleanupPending", "Removing team resources before releasing the author lock")
+	// Intermediate reference saves must preserve the last observed conflict.
+	if !apiMeta.IsStatusConditionTrue(c.Status.Conditions, "Deleting") {
+		setCleanupPending(c)
+	}
 	challengeCondition(c, "Ready", false, "Deleting", "The Challenge is being deleted")
 	for _, spec := range c.Spec.Teams {
 		found := false
@@ -104,9 +108,14 @@ func (r *ProblemChallengeReconciler) cleanupResult(ctx context.Context, c *labv1
 	}
 	result := ctrl.Result{}
 	if pending {
+		setCleanupPending(c)
 		result.RequeueAfter = 5 * time.Second
 	}
 	return result, r.saveChallenge(ctx, c)
+}
+
+func setCleanupPending(c *labv1alpha1.ProblemChallenge) {
+	challengeCondition(c, "Deleting", true, "CleanupPending", "Removing team resources before releasing the author lock")
 }
 
 // 親Snapshotを削除する前に、すでに作られた子のUIDを保存する。status保存前のクラッシュにも対応する。
@@ -134,7 +143,36 @@ func (r *ProblemChallengeReconciler) captureDeletingSnapshot(ctx context.Context
 			return err
 		}
 	}
+	ref := c.Status.SnapshotRef
+	if err := r.recoverCSIContent(ctx, c.Namespace, ref.VolumeSnapshotRef, &ref.VolumeSnapshotContentRef); err != nil {
+		return err
+	}
+	if err := r.recoverCSIContent(ctx, c.Namespace, ref.BundleVolumeSnapshotRef, &ref.BundleVolumeSnapshotContentRef); err != nil {
+		return err
+	}
+	for i := range ref.AdditionalDisks {
+		disk := &ref.AdditionalDisks[i]
+		if err := r.recoverCSIContent(ctx, c.Namespace, disk.VolumeSnapshotRef, &disk.VolumeSnapshotContentRef); err != nil {
+			return err
+		}
+	}
 	return r.saveChallenge(ctx, c)
+}
+
+// The VolumeSnapshot may have disappeared before it published its CSI binding.
+func (r *ProblemChallengeReconciler) recoverCSIContent(ctx context.Context, namespace string, volumeRef *labv1alpha1.TeamResourceReference, storageRef **labv1alpha1.TeamResourceReference) error {
+	if volumeRef == nil || *storageRef != nil {
+		return nil
+	}
+	storage := &csiv1.VolumeSnapshotContent{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: dynamicCSIContentName(volumeRef.UID)}, storage); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !csiSnapshotBindingMatches(storage, namespace, volumeRef) {
+		return resourceFailure("ResourceConflict", "Do not delete unrelated CSI snapshot content")
+	}
+	*storageRef = resourceRef(storage)
+	return nil
 }
 
 // 生成処理が残る間は、復元先VM/PVCを削除しない。Cloneと内部Restoreの消失を確認してから次へ進む。
@@ -437,8 +475,7 @@ func (r *ProblemChallengeReconciler) cleanupCSIContent(ctx context.Context, c *l
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: storageRef.Name}, storage); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	binding := storage.Spec.VolumeSnapshotRef
-	if volumeRef == nil || storage.UID != storageRef.UID || binding.UID != volumeRef.UID || binding.Name != volumeRef.Name || binding.Namespace != c.Namespace || storage.Spec.Source.VolumeHandle == nil {
+	if volumeRef == nil || storage.UID != storageRef.UID || !csiSnapshotBindingMatches(storage, c.Namespace, volumeRef) {
 		return false, resourceFailure("ResourceConflict", "Do not delete unrelated CSI snapshot content")
 	}
 	if storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentDelete && storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentRetain {

@@ -611,6 +611,45 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
 		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
 	})
+	It("recovers retained CSI content after both snapshot parents disappear", func() {
+		f := newChallengeFixture()
+		f.quiesce()
+		f.finishSnapshot()
+		ref := f.challenge.Status.SnapshotRef
+		storage := &csiv1.VolumeSnapshotContent{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: ref.VolumeSnapshotContentRef.Name}, storage)).To(Succeed())
+		Expect(f.client.Delete(ctx, storage)).To(Succeed())
+		storage.ObjectMeta = metav1.ObjectMeta{
+			Name: dynamicCSIContentName(ref.VolumeSnapshotRef.UID), Finalizers: []string{"test-csi-cleanup"},
+		}
+		storage.Spec.DeletionPolicy = csiv1.VolumeSnapshotContentRetain
+		Expect(f.client.Create(ctx, storage)).To(Succeed())
+		Expect(f.client.Delete(ctx, &csiv1.VolumeSnapshot{ObjectMeta: metav1.ObjectMeta{Name: ref.VolumeSnapshotRef.Name, Namespace: f.challenge.Namespace}})).To(Succeed())
+		Expect(f.client.Delete(ctx, &snapshotv1.VirtualMachineSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: ref.ContentRef.Name, Namespace: f.challenge.Namespace}})).To(Succeed())
+		Expect(f.client.Delete(ctx, f.snapshot())).To(Succeed())
+		ref.VolumeSnapshotContentRef = nil
+		Expect(f.client.Status().Update(ctx, f.challenge)).To(Succeed())
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+
+		Expect(f.challenge.Status.SnapshotRef.VolumeSnapshotContentRef).To(Equal(resourceRef(storage)))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(storage), storage)).To(Succeed())
+		Expect(storage.Spec.DeletionPolicy).To(Equal(csiv1.VolumeSnapshotContentDelete))
+		Expect(storage.Annotations).To(HaveKey(csiSnapshotBeingDeletedAnnotation))
+		Expect(storage.DeletionTimestamp.IsZero()).To(BeFalse())
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
+
+		storage.Finalizers = nil
+		Expect(f.client.Update(ctx, storage)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
+	})
 	It("continues deleting other team VMs when a recorded PVC is replaced", func() {
 		f := newChallengeFixture()
 		f.enableBundle()
@@ -635,6 +674,22 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("ResourceConflict"))
 		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
 		Expect(pvc.OwnerReferences).To(BeEmpty())
+
+		var reasons []string
+		f.reconciler.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if challenge, ok := obj.(*labv1alpha1.ProblemChallenge); ok && subresource == "status" {
+					reasons = append(reasons, apiMeta.FindStatusCondition(challenge.Status.Conditions, "Deleting").Reason)
+				}
+				return cl.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		})
+		f.reconcileChallenge()
+		Expect(reasons).NotTo(ContainElement("CleanupPending"))
+		// Once the conflict is gone, ordinary cleanup progress is reported again.
+		Expect(f.client.Delete(ctx, pvc)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("CleanupPending"))
 	})
 	DescribeTable("leaves a same-snapshot PVC without restore provenance untouched",
 		func(createClone bool) {
