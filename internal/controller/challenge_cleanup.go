@@ -18,13 +18,13 @@ package controller
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
 	csiv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clonev1 "kubevirt.io/api/clone/v1beta1"
@@ -35,12 +35,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
+const csiSnapshotBeingDeletedAnnotation = "snapshot.storage.kubernetes.io/volumesnapshot-being-deleted"
+
 // Clone/Restoreを先に止め、VM、ディスク、Snapshotの順で片付ける。全部消えるまで作問側のロックを保持する。
 func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *labv1alpha1.ProblemChallenge) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(c, challengeCleanupFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	challengeCondition(c, "Deleting", true, "CleanupPending", "Removing team resources before releasing the author lock")
+	// Intermediate reference saves must preserve the last observed conflict.
+	if !apiMeta.IsStatusConditionTrue(c.Status.Conditions, "Deleting") {
+		setCleanupPending(c)
+	}
 	challengeCondition(c, "Ready", false, "Deleting", "The Challenge is being deleted")
 	for _, spec := range c.Spec.Teams {
 		found := false
@@ -53,9 +58,6 @@ func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *lab
 			c.Status.Teams = append(c.Status.Teams, labv1alpha1.ProblemChallengeTeamStatus{ID: spec.ID})
 		}
 	}
-	if err := r.captureDeletingSnapshot(ctx, c); err != nil {
-		return r.cleanupResult(ctx, c, false, err)
-	}
 	pending, err := r.deleteCloneProducers(ctx, c)
 	if pending || err != nil {
 		return r.cleanupResult(ctx, c, pending, err)
@@ -67,6 +69,9 @@ func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *lab
 	pending, err = r.deleteTeamPVCs(ctx, c)
 	if pending || err != nil {
 		return r.cleanupResult(ctx, c, pending, err)
+	}
+	if err := r.captureDeletingSnapshot(ctx, c); err != nil {
+		return r.cleanupResult(ctx, c, false, err)
 	}
 	pending, err = r.deleteSavedSnapshot(ctx, c)
 	if pending || err != nil {
@@ -103,9 +108,14 @@ func (r *ProblemChallengeReconciler) cleanupResult(ctx context.Context, c *labv1
 	}
 	result := ctrl.Result{}
 	if pending {
+		setCleanupPending(c)
 		result.RequeueAfter = 5 * time.Second
 	}
 	return result, r.saveChallenge(ctx, c)
+}
+
+func setCleanupPending(c *labv1alpha1.ProblemChallenge) {
+	challengeCondition(c, "Deleting", true, "CleanupPending", "Removing team resources before releasing the author lock")
 }
 
 // 親Snapshotを削除する前に、すでに作られた子のUIDを保存する。status保存前のクラッシュにも対応する。
@@ -113,28 +123,56 @@ func (r *ProblemChallengeReconciler) captureDeletingSnapshot(ctx context.Context
 	s := &snapshotv1.VirtualMachineSnapshot{}
 	err := r.reader().Get(ctx, types.NamespacedName{Name: challengeSnapshotName(c), Namespace: c.Namespace}, s)
 	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
+		if c.Status.SnapshotRef == nil {
+			return nil
+		}
+		// A recorded parent may already be gone. Recover its content by UID.
+		s.Name, s.UID = c.Status.SnapshotRef.Name, c.Status.SnapshotRef.UID
+	} else if err != nil {
 		return err
-	}
-	if !ownedByChallenge(s, c) || (c.Status.SnapshotRef != nil && c.Status.SnapshotRef.UID != s.UID) {
-		return resourceFailure("ResourceConflict", "Do not delete another snapshot")
-	}
-	if c.Status.SnapshotRef == nil {
-		c.Status.SnapshotRef = &labv1alpha1.ChallengeSnapshotReference{Name: s.Name, UID: s.UID}
+	} else {
+		if !ownedByChallenge(s, c) || (c.Status.SnapshotRef != nil && (c.Status.SnapshotRef.Name != s.Name || c.Status.SnapshotRef.UID != s.UID)) {
+			return resourceFailure("ResourceConflict", "Do not delete another snapshot")
+		}
+		if c.Status.SnapshotRef == nil {
+			c.Status.SnapshotRef = &labv1alpha1.ChallengeSnapshotReference{Name: s.Name, UID: s.UID}
+		}
 	}
 	if c.Status.SourceProblem != nil {
-		_, _, err = r.recordSnapshotChildren(ctx, c, s)
-		// rootが除外された保存も片付ける。存在しない子は、削除がすでに進んだものとして扱う。
-		if failure, ok := err.(*challengeResourceError); ok && (failure.reason == "RootDiskExcluded" || failure.reason == "SnapshotContentMissing" || failure.reason == "VolumeSnapshotMissing" || failure.reason == "VolumeSnapshotContentMissing") {
-			err = nil
+		if _, _, err := r.recordSnapshotChildren(ctx, c, s, nil); err != nil {
+			return err
 		}
-		if err != nil {
+	}
+	ref := c.Status.SnapshotRef
+	if err := r.recoverCSIContent(ctx, c.Namespace, ref.VolumeSnapshotRef, &ref.VolumeSnapshotContentRef); err != nil {
+		return err
+	}
+	if err := r.recoverCSIContent(ctx, c.Namespace, ref.BundleVolumeSnapshotRef, &ref.BundleVolumeSnapshotContentRef); err != nil {
+		return err
+	}
+	for i := range ref.AdditionalDisks {
+		disk := &ref.AdditionalDisks[i]
+		if err := r.recoverCSIContent(ctx, c.Namespace, disk.VolumeSnapshotRef, &disk.VolumeSnapshotContentRef); err != nil {
 			return err
 		}
 	}
 	return r.saveChallenge(ctx, c)
+}
+
+// The VolumeSnapshot may have disappeared before it published its CSI binding.
+func (r *ProblemChallengeReconciler) recoverCSIContent(ctx context.Context, namespace string, volumeRef *labv1alpha1.TeamResourceReference, storageRef **labv1alpha1.TeamResourceReference) error {
+	if volumeRef == nil || *storageRef != nil {
+		return nil
+	}
+	storage := &csiv1.VolumeSnapshotContent{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: dynamicCSIContentName(volumeRef.UID)}, storage); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !csiSnapshotBindingMatches(storage, namespace, volumeRef) {
+		return resourceFailure("ResourceConflict", "Do not delete unrelated CSI snapshot content")
+	}
+	*storageRef = resourceRef(storage)
+	return nil
 }
 
 // 生成処理が残る間は、復元先VM/PVCを削除しない。Cloneと内部Restoreの消失を確認してから次へ進む。
@@ -150,6 +188,9 @@ func (r *ProblemChallengeReconciler) deleteCloneProducers(ctx context.Context, c
 		}
 		if err != nil {
 			return false, err
+		}
+		if team.CloneRef == nil && !ownedByChallenge(clone, c) {
+			continue
 		}
 		if !ownedByChallenge(clone, c) || (team.CloneRef != nil && team.CloneRef.UID != clone.UID) {
 			return false, resourceFailure("ResourceConflict", "Do not delete another clone")
@@ -176,6 +217,9 @@ func (r *ProblemChallengeReconciler) deleteCloneProducers(ctx context.Context, c
 			if restore.Spec.Target.Name != vmName {
 				continue
 			}
+			if team.CloneRef == nil && team.VMRef == nil {
+				continue
+			}
 			if team.CloneRef == nil || !hasOwner(restore, "VirtualMachineClone", team.CloneRef.UID) || restore.Spec.VirtualMachineSnapshotName != challengeSnapshotName(c) {
 				return false, resourceFailure("ResourceConflict", "An unrelated restore targets a team VM")
 			}
@@ -193,64 +237,22 @@ func (r *ProblemChallengeReconciler) deleteCloneProducers(ctx context.Context, c
 // status保存前に作られたVM/PVCも固定名で見つけ、由来を確認して参照を保存してから削除する。
 func (r *ProblemChallengeReconciler) deleteTeamVMs(ctx context.Context, c *labv1alpha1.ProblemChallenge) (bool, error) {
 	pending := false
+	var conflict error
 	for index := range c.Status.Teams {
-		team := &c.Status.Teams[index]
-		_, name, pvcName := challengeTeamNames(c, team.ID)
-		vm := &virtv1.VirtualMachine{}
-		err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: c.Namespace}, vm)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
-		if err == nil {
-			if !ownedByChallenge(vm, c) && team.CloneRef != nil && strings.HasPrefix(vm.Annotations["restore.kubevirt.io/lastRestoreUID"], "tmp-restore-"+string(team.CloneRef.UID)+"-") && len(vm.OwnerReferences) == 0 {
-				if err := controllerutil.SetControllerReference(c, vm, r.Scheme); err != nil {
-					return false, err
-				}
-				if err := r.Update(ctx, vm); err != nil {
-					return false, err
-				}
+		teamPending, err := r.deleteTeamVM(ctx, c, &c.Status.Teams[index])
+		if err != nil {
+			if _, ok := err.(*challengeResourceError); !ok {
+				return false, err
 			}
-			if !ownedByChallenge(vm, c) || (team.VMRef != nil && team.VMRef.UID != vm.UID) {
-				return false, resourceFailure("ResourceConflict", "Do not delete another team VM")
+			if conflict == nil {
+				conflict = err
 			}
-			team.VMRef = resourceRef(vm)
+			continue
 		}
-		pvc := &corev1.PersistentVolumeClaim{}
-		pvcErr := r.reader().Get(ctx, types.NamespacedName{Name: pvcName, Namespace: c.Namespace}, pvc)
-		if pvcErr == nil {
-			if !ownedByChallenge(pvc, c) {
-				if err := r.adoptTeamPVC(ctx, c, team, pvc); err != nil {
-					return false, err
-				}
-			}
-			if team.PVCRef != nil && team.PVCRef.UID != pvc.UID {
-				return false, resourceFailure("ResourceConflict", "Recorded PVC identity changed during cleanup")
-			}
-			team.PVCRef = resourceRef(pvc)
-		} else if !apierrors.IsNotFound(pvcErr) {
-			return false, pvcErr
-		}
-		if err := r.saveChallenge(ctx, c); err != nil {
-			return false, err
-		}
-		if err == nil {
-			if vm.DeletionTimestamp.IsZero() {
-				if err := r.Delete(ctx, vm, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &vm.UID}); err != nil {
-					return false, client.IgnoreNotFound(err)
-				}
-			}
-			pending = true
-		}
-		vmi := &virtv1.VirtualMachineInstance{}
-		instanceErr := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: c.Namespace}, vmi)
-		if instanceErr == nil {
-			if team.VMRef == nil || !hasOwner(vmi, "VirtualMachine", team.VMRef.UID) {
-				return false, resourceFailure("ResourceConflict", "An unrelated VMI occupies the team name")
-			}
-			pending = true
-		} else if !apierrors.IsNotFound(instanceErr) {
-			return false, instanceErr
-		}
+		pending = pending || teamPending
+	}
+	if conflict != nil {
+		return pending, conflict
 	}
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels{challengeUIDLabel: string(c.UID), virtv1.AppLabel: "virt-launcher"}); err != nil {
@@ -259,27 +261,122 @@ func (r *ProblemChallengeReconciler) deleteTeamVMs(ctx context.Context, c *labv1
 	return pending || len(pods.Items) != 0, nil
 }
 
+func (r *ProblemChallengeReconciler) deleteTeamVM(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus) (bool, error) {
+	_, name, pvcName := challengeTeamNames(c, team.ID)
+	key := types.NamespacedName{Name: name, Namespace: c.Namespace}
+	vm := &virtv1.VirtualMachine{}
+	err := r.reader().Get(ctx, key, vm)
+	vmExists := err == nil
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	if vmExists {
+		if team.VMRef != nil && (team.VMRef.Name != name || team.VMRef.UID != vm.UID) {
+			return false, resourceFailure("ResourceConflict", "Recorded team VM identity changed during cleanup")
+		}
+		if !ownedByChallenge(vm, c) && len(vm.OwnerReferences) == 0 && restoredByClone(vm, team.CloneRef) {
+			if err := controllerutil.SetControllerReference(c, vm, r.Scheme); err != nil {
+				return false, err
+			}
+			if err := r.Update(ctx, vm); err != nil {
+				return false, err
+			}
+		}
+		if ownedByChallenge(vm, c) {
+			team.VMRef = resourceRef(vm)
+		} else if team.VMRef != nil {
+			return false, resourceFailure("ResourceConflict", "Do not delete another team VM")
+		} else {
+			vmExists = false
+		}
+	}
+	if err := r.captureTeamDisk(ctx, c, team, pvcName, "root", &team.PVCRef); err != nil {
+		return false, err
+	}
+	if c.Status.SourceProblem != nil && c.Status.SourceProblem.BundlePVCUID != "" {
+		if err := r.captureTeamDisk(ctx, c, team, name+"-bundle", "bundle", &team.BundlePVCRef); err != nil {
+			return false, err
+		}
+	}
+	if err := r.saveChallenge(ctx, c); err != nil {
+		return false, err
+	}
+	if vmExists && vm.DeletionTimestamp.IsZero() {
+		if err := r.Delete(ctx, vm, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &vm.UID}); client.IgnoreNotFound(err) != nil {
+			return false, err
+		}
+	}
+	vmi := &virtv1.VirtualMachineInstance{}
+	if err := r.reader().Get(ctx, key, vmi); err != nil {
+		return vmExists, client.IgnoreNotFound(err)
+	}
+	if team.VMRef == nil {
+		return vmExists, nil
+	}
+	if !hasOwner(vmi, "VirtualMachine", team.VMRef.UID) {
+		return false, resourceFailure("ResourceConflict", "An unrelated VMI occupies the team name")
+	}
+	return true, nil
+}
+
+func (r *ProblemChallengeReconciler) captureTeamDisk(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, name, disk string, ref **labv1alpha1.TeamResourceReference) error {
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: c.Namespace}, pvc); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if *ref != nil && ((*ref).Name != name || (*ref).UID != pvc.UID) {
+		return resourceFailure("ResourceConflict", "Recorded team PVC identity changed during cleanup")
+	}
+	if !ownedByChallenge(pvc, c) {
+		if !pvcRestoredByClone(pvc, team.CloneRef) {
+			if *ref != nil {
+				return resourceFailure("ResourceConflict", "Cannot prove restored PVC ownership")
+			}
+			return nil
+		}
+		if err := r.adoptTeamDisk(ctx, c, team, pvc, disk); err != nil {
+			return err
+		}
+	}
+	return rememberRef(ref, pvc)
+}
+
 func (r *ProblemChallengeReconciler) deleteTeamPVCs(ctx context.Context, c *labv1alpha1.ProblemChallenge) (bool, error) {
 	pending := false
 	for _, team := range c.Status.Teams {
-		_, _, name := challengeTeamNames(c, team.ID)
-		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: c.Namespace}, pvc)
-		if apierrors.IsNotFound(err) {
-			continue
+		_, vmName, name := challengeTeamNames(c, team.ID)
+		disks := []struct {
+			name string
+			ref  *labv1alpha1.TeamResourceReference
+		}{{name, team.PVCRef}}
+		if c.Status.SourceProblem != nil && c.Status.SourceProblem.BundlePVCUID != "" {
+			disks = append(disks, struct {
+				name string
+				ref  *labv1alpha1.TeamResourceReference
+			}{vmName + "-bundle", team.BundlePVCRef})
 		}
-		if err != nil {
-			return false, err
-		}
-		if team.PVCRef == nil || team.PVCRef.Name != pvc.Name || team.PVCRef.UID != pvc.UID || !ownedByChallenge(pvc, c) {
-			return false, resourceFailure("ResourceConflict", "Cannot prove restored PVC ownership")
-		}
-		if pvc.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, pvc, client.Preconditions{UID: &pvc.UID}); err != nil {
-				return false, client.IgnoreNotFound(err)
+		for _, disk := range disks {
+			pvc := &corev1.PersistentVolumeClaim{}
+			err := r.reader().Get(ctx, types.NamespacedName{Name: disk.name, Namespace: c.Namespace}, pvc)
+			if apierrors.IsNotFound(err) {
+				continue
 			}
+			if err != nil {
+				return false, err
+			}
+			if disk.ref == nil && !ownedByChallenge(pvc, c) {
+				continue
+			}
+			if disk.ref == nil || disk.ref.Name != pvc.Name || disk.ref.UID != pvc.UID || !ownedByChallenge(pvc, c) {
+				return false, resourceFailure("ResourceConflict", "Cannot prove restored PVC ownership")
+			}
+			if pvc.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, pvc, client.Preconditions{UID: &pvc.UID}); err != nil {
+					return false, client.IgnoreNotFound(err)
+				}
+			}
+			pending = true
 		}
-		pending = true
 	}
 	return pending, nil
 }
@@ -289,6 +386,17 @@ func (r *ProblemChallengeReconciler) deleteSavedSnapshot(ctx context.Context, c 
 	ref := c.Status.SnapshotRef
 	if ref == nil {
 		return false, nil
+	}
+	pairs := []labv1alpha1.ChallengeDiskSnapshotReference{
+		{VolumeSnapshotRef: ref.VolumeSnapshotRef, VolumeSnapshotContentRef: ref.VolumeSnapshotContentRef},
+		{VolumeSnapshotRef: ref.BundleVolumeSnapshotRef, VolumeSnapshotContentRef: ref.BundleVolumeSnapshotContentRef},
+	}
+	pairs = append(pairs, ref.AdditionalDisks...)
+	// Set the policy before KubeVirt or the snapshot controller cascades the deletion.
+	for _, pair := range pairs {
+		if _, err := r.cleanupCSIContent(ctx, c, pair, false); err != nil {
+			return false, err
+		}
 	}
 	s := &snapshotv1.VirtualMachineSnapshot{}
 	err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: c.Namespace}, s)
@@ -317,7 +425,9 @@ func (r *ProblemChallengeReconciler) deleteSavedSnapshot(ctx context.Context, c 
 		{ref.ContentRef, &snapshotv1.VirtualMachineSnapshotContent{}, "VirtualMachineSnapshot", ref.UID, c.Namespace},
 	}
 	if ref.ContentRef != nil {
-		objects = append(objects, snapshotChild{ref.VolumeSnapshotRef, &csiv1.VolumeSnapshot{}, "VirtualMachineSnapshotContent", ref.ContentRef.UID, c.Namespace})
+		for _, pair := range pairs {
+			objects = append(objects, snapshotChild{pair.VolumeSnapshotRef, &csiv1.VolumeSnapshot{}, "VirtualMachineSnapshotContent", ref.ContentRef.UID, c.Namespace})
+		}
 	}
 	for _, entry := range objects {
 		if entry.ref == nil {
@@ -345,25 +455,50 @@ func (r *ProblemChallengeReconciler) deleteSavedSnapshot(ctx context.Context, c 
 		}
 		return true, nil
 	}
-	if storageRef := ref.VolumeSnapshotContentRef; storageRef != nil {
-		storage := &csiv1.VolumeSnapshotContent{}
-		err := r.reader().Get(ctx, types.NamespacedName{Name: storageRef.Name}, storage)
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
+	pending := false
+	for _, pair := range pairs {
+		exists, err := r.cleanupCSIContent(ctx, c, pair, true)
 		if err != nil {
 			return false, err
 		}
-		binding := storage.Spec.VolumeSnapshotRef
-		if ref.VolumeSnapshotRef == nil || storage.UID != storageRef.UID || binding.UID != ref.VolumeSnapshotRef.UID || binding.Name != ref.VolumeSnapshotRef.Name || binding.Namespace != c.Namespace || storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentDelete {
-			return false, resourceFailure("ResourceConflict", "Do not delete unrelated CSI snapshot content")
-		}
-		if storage.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, storage, client.Preconditions{UID: &storage.UID}); err != nil {
-				return false, client.IgnoreNotFound(err)
-			}
-		}
-		return true, nil
+		pending = pending || exists
 	}
-	return false, nil
+	return pending, nil
+}
+
+func (r *ProblemChallengeReconciler) cleanupCSIContent(ctx context.Context, c *labv1alpha1.ProblemChallenge, pair labv1alpha1.ChallengeDiskSnapshotReference, remove bool) (bool, error) {
+	storageRef, volumeRef := pair.VolumeSnapshotContentRef, pair.VolumeSnapshotRef
+	if storageRef == nil {
+		return false, nil
+	}
+	storage := &csiv1.VolumeSnapshotContent{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: storageRef.Name}, storage); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if volumeRef == nil || storage.UID != storageRef.UID || !csiSnapshotBindingMatches(storage, c.Namespace, volumeRef) {
+		return false, resourceFailure("ResourceConflict", "Do not delete unrelated CSI snapshot content")
+	}
+	if storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentDelete && storage.Spec.DeletionPolicy != csiv1.VolumeSnapshotContentRetain {
+		return false, resourceFailure("ResourceConflict", "Unexpected CSI snapshot deletion policy")
+	}
+	// If the VolumeSnapshot has already disappeared, its controller can no
+	// longer mark this bound content for deletion by the CSI sidecar.
+	markOrphan := remove && storage.Annotations[csiSnapshotBeingDeletedAnnotation] == ""
+	if storage.Spec.DeletionPolicy == csiv1.VolumeSnapshotContentRetain || markOrphan {
+		patch := client.MergeFromWithOptions(storage.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		storage.Spec.DeletionPolicy = csiv1.VolumeSnapshotContentDelete
+		if markOrphan {
+			metav1.SetMetaDataAnnotation(&storage.ObjectMeta, csiSnapshotBeingDeletedAnnotation, "yes")
+		}
+		if err := r.Patch(ctx, storage, patch); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+	}
+	if remove && storage.DeletionTimestamp.IsZero() {
+		preconditions := client.Preconditions{UID: &storage.UID, ResourceVersion: &storage.ResourceVersion}
+		if err := r.Delete(ctx, storage, preconditions); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+	}
+	return true, nil
 }
