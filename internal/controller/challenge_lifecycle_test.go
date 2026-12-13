@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
@@ -36,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/events"
 	clonev1 "kubevirt.io/api/clone/v1beta1"
 	virtv1 "kubevirt.io/api/core/v1"
 	snapshotv1 "kubevirt.io/api/snapshot/v1beta1"
@@ -719,6 +721,94 @@ var _ = Describe("Challenge lifecycle", func() {
 		Entry("before Clone creation", false),
 		Entry("after Clone creation", true),
 	)
+
+	It("records an Event on a PVC left in place during cleanup", func() {
+		f := newChallengeFixture()
+		recorder := events.NewFakeRecorder(100)
+		f.reconciler.Recorder = recorder
+		bundle := f.enableBundle()
+		f.quiesce()
+		_, vmName, _ := challengeTeamNames(f.challenge, "a")
+		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: vmName + "-bundle", Namespace: f.challenge.Namespace}, Spec: *bundle.Spec.DeepCopy()}
+		Expect(f.client.Create(ctx, pvc)).To(Succeed())
+		f.finishSnapshot()
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 12 {
+			f.reconcileChallenge()
+		}
+
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+		var recorded []string
+		for len(recorder.Events) > 0 {
+			recorded = append(recorded, <-recorder.Events)
+		}
+		Expect(recorded).To(ContainElement("Warning CleanupSkipped ProblemChallenge round did not delete this PersistentVolumeClaim because it could not prove the Challenge created it"))
+	})
+	It("replaces a resolved conflict reason when cleanup stops on a temporary error", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.bootTeams()
+		a := f.challenge.Status.Teams[0]
+		pvc := &corev1.PersistentVolumeClaim{}
+		key := types.NamespacedName{Name: a.BundlePVCRef.Name, Namespace: f.challenge.Namespace}
+		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
+		Expect(f.client.Delete(ctx, pvc)).To(Succeed())
+		pvc.ResourceVersion = ""
+		pvc.OwnerReferences = nil
+		pvc.Annotations = nil
+		Expect(f.client.Create(ctx, pvc)).To(Succeed())
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("ResourceConflict"))
+
+		// The conflict is resolved, but the next pass stops on a temporary API error.
+		Expect(f.client.Delete(ctx, pvc)).To(Succeed())
+		failing := interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					return errors.New("temporary list failure")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		})
+		f.reconciler.Client, f.reconciler.APIReader = failing, failing
+		_, err := f.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.challenge)})
+		Expect(err).To(MatchError("temporary list failure"))
+
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), f.challenge)).To(Succeed())
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("CleanupRetrying"))
+	})
+	It("adopts restored team PVCs during cleanup after the snapshot content is gone", func() {
+		f := newChallengeFixture()
+		f.enableBundle()
+		f.quiesce()
+		f.finishSnapshot()
+		vm := f.finishClone("a")
+		Expect(f.challenge.Status.Teams[0].CloneRef).NotTo(BeNil())
+		_, _, rootName := challengeTeamNames(f.challenge, "a")
+		root := &corev1.PersistentVolumeClaim{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: rootName, Namespace: vm.Namespace}, root)).To(Succeed())
+		Expect(root.OwnerReferences).To(BeEmpty())
+		ref := f.challenge.Status.SnapshotRef
+		Expect(f.client.Delete(ctx, &snapshotv1.VirtualMachineSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: ref.ContentRef.Name, Namespace: f.challenge.Namespace}})).To(Succeed())
+		Expect(f.client.Delete(ctx, f.snapshot())).To(Succeed())
+
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 12 {
+			f.reconcileChallenge()
+		}
+
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{})).To(MatchError(apierrors.IsNotFound, "challenge removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(root), &corev1.PersistentVolumeClaim{})).To(MatchError(apierrors.IsNotFound, "root PVC removed"))
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: vm.Name + "-bundle", Namespace: vm.Namespace}, &corev1.PersistentVolumeClaim{})).To(MatchError(apierrors.IsNotFound, "bundle PVC removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(vm), &virtv1.VirtualMachine{})).To(MatchError(apierrors.IsNotFound, "team VM removed"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
+	})
 	It("captures bundle snapshot children during cleanup even if the root snapshot is already gone", func() {
 		f := newChallengeFixture()
 		f.enableBundle()

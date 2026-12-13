@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	clonev1 "kubevirt.io/api/clone/v1beta1"
 	virtv1 "kubevirt.io/api/core/v1"
 	snapshotv1 "kubevirt.io/api/snapshot/v1beta1"
@@ -53,6 +54,8 @@ type ProblemChallengeReconciler struct {
 	Scheme    *runtime.Scheme
 	// 初回の起動だけをKubeVirtのstart APIへ依頼する。テストではAPIの応答を差し替える。
 	StartVM func(context.Context, *virtv1.VirtualMachine) error
+	// 削除処理で残したリソースを運営者に知らせる。nilならEventを出さない。
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problemchallenges,verbs=get;list;watch;update;patch
@@ -71,6 +74,7 @@ type ProblemChallengeReconciler struct {
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots;volumesnapshotcontents,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *ProblemChallengeReconciler) reader() client.Reader {
 	if r.APIReader != nil {

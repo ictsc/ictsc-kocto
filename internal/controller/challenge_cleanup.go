@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const csiSnapshotBeingDeletedAnnotation = "snapshot.storage.kubernetes.io/volumesnapshot-being-deleted"
@@ -104,6 +105,14 @@ func (r *ProblemChallengeReconciler) cleanupResult(ctx context.Context, c *labv1
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, r.saveChallenge(ctx, c)
 	}
 	if err != nil {
+		// 衝突の理由は途中の保存でも残している。衝突が解消した後に一時的なエラーで止まると、
+		// 古い理由が表示され続けるので、再試行中であることに置き換える。
+		if deleting := apiMeta.FindStatusCondition(c.Status.Conditions, "Deleting"); deleting != nil && deleting.Reason != "CleanupPending" && deleting.Reason != "CleanupRetrying" {
+			challengeCondition(c, "Deleting", true, "CleanupRetrying", "Retrying cleanup after a temporary error")
+			if saveErr := r.saveChallenge(ctx, c); saveErr != nil {
+				log.FromContext(ctx).Error(saveErr, "Failed to save ProblemChallenge cleanup status")
+			}
+		}
 		return ctrl.Result{}, err
 	}
 	result := ctrl.Result{}
@@ -116,6 +125,17 @@ func (r *ProblemChallengeReconciler) cleanupResult(ctx context.Context, c *labv1
 
 func setCleanupPending(c *labv1alpha1.ProblemChallenge) {
 	challengeCondition(c, "Deleting", true, "CleanupPending", "Removing team resources before releasing the author lock")
+}
+
+// 由来を証明できず削除しなかったリソースを、そのリソース自身のEventで運営者に知らせる。
+// 削除処理は再試行のたびに通るが、同じ内容のEventはEventSeriesにまとめられる。
+func (r *ProblemChallengeReconciler) recordLeftResource(ctx context.Context, c *labv1alpha1.ProblemChallenge, object client.Object, kind string) {
+	log.FromContext(ctx).Info("Left unproven resource during cleanup", "kind", kind, "name", object.GetName())
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(object, c, corev1.EventTypeWarning, "CleanupSkipped", "Cleanup",
+		"ProblemChallenge %s did not delete this %s because it could not prove the Challenge created it", c.Name, kind)
 }
 
 // 親Snapshotを削除する前に、すでに作られた子のUIDを保存する。status保存前のクラッシュにも対応する。
@@ -190,6 +210,7 @@ func (r *ProblemChallengeReconciler) deleteCloneProducers(ctx context.Context, c
 			return false, err
 		}
 		if team.CloneRef == nil && !ownedByChallenge(clone, c) {
+			r.recordLeftResource(ctx, c, clone, "VirtualMachineClone")
 			continue
 		}
 		if !ownedByChallenge(clone, c) || (team.CloneRef != nil && team.CloneRef.UID != clone.UID) {
@@ -218,6 +239,7 @@ func (r *ProblemChallengeReconciler) deleteCloneProducers(ctx context.Context, c
 				continue
 			}
 			if team.CloneRef == nil && team.VMRef == nil {
+				r.recordLeftResource(ctx, c, restore, "VirtualMachineRestore")
 				continue
 			}
 			if team.CloneRef == nil || !hasOwner(restore, "VirtualMachineClone", team.CloneRef.UID) || restore.Spec.VirtualMachineSnapshotName != challengeSnapshotName(c) {
@@ -287,6 +309,7 @@ func (r *ProblemChallengeReconciler) deleteTeamVM(ctx context.Context, c *labv1a
 		} else if team.VMRef != nil {
 			return false, resourceFailure("ResourceConflict", "Do not delete another team VM")
 		} else {
+			r.recordLeftResource(ctx, c, vm, "VirtualMachine")
 			vmExists = false
 		}
 	}
@@ -334,7 +357,7 @@ func (r *ProblemChallengeReconciler) captureTeamDisk(ctx context.Context, c *lab
 			}
 			return nil
 		}
-		if err := r.adoptTeamDisk(ctx, c, team, pvc, disk); err != nil {
+		if err := r.adoptCleanupDisk(ctx, c, team, pvc, disk); err != nil {
 			return err
 		}
 	}
@@ -365,6 +388,7 @@ func (r *ProblemChallengeReconciler) deleteTeamPVCs(ctx context.Context, c *labv
 				return false, err
 			}
 			if disk.ref == nil && !ownedByChallenge(pvc, c) {
+				r.recordLeftResource(ctx, c, pvc, "PersistentVolumeClaim")
 				continue
 			}
 			if disk.ref == nil || disk.ref.Name != pvc.Name || disk.ref.UID != pvc.UID || !ownedByChallenge(pvc, c) {

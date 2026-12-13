@@ -370,6 +370,9 @@ func (r *ProblemChallengeReconciler) diskSnapshot(ctx context.Context, c *labv1a
 	}
 	content := &snapshotv1.VirtualMachineSnapshotContent{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.ContentRef.Name, Namespace: c.Namespace}, content); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil, resourceFailure("SnapshotContentMissing", "Recorded snapshot content is missing")
+		}
 		return "", nil, err
 	}
 	if content.UID != ref.ContentRef.UID || content.Name != challengeSnapshotContentName(ref.UID) {

@@ -273,12 +273,6 @@ func (r *ProblemChallengeReconciler) adoptTeamPVC(ctx context.Context, c *labv1a
 }
 
 func (r *ProblemChallengeReconciler) adoptTeamDisk(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, pvc *corev1.PersistentVolumeClaim, disk string) error {
-	_, vmName, pvcName := challengeTeamNames(c, team.ID)
-	ref := team.PVCRef
-	if disk == "bundle" {
-		pvcName = vmName + "-bundle"
-		ref = team.BundlePVCRef
-	}
 	if !ownedByChallenge(pvc, c) && !pvcRestoredByClone(pvc, team.CloneRef) {
 		return resourceFailure("ResourceConflict", "Cannot prove the PVC was created by this team's restore")
 	}
@@ -286,7 +280,39 @@ func (r *ProblemChallengeReconciler) adoptTeamDisk(ctx context.Context, c *labv1
 	if err != nil {
 		return err
 	}
-	if pvc.Name != pvcName || pvc.UID == sourcePVC.UID || (ref != nil && ref.UID != pvc.UID) {
+	return r.claimTeamDisk(ctx, c, team, pvc, disk, snapshotName, sourcePVC.UID, &sourcePVC.Spec)
+}
+
+// 削除時は、statusに記録した参照だけで所有関係を確かめる。Snapshotの親が先に消えていても取り込める。
+// StorageClassなどの照合は起動してよいかの確認なので、削除時には行わない。
+func (r *ProblemChallengeReconciler) adoptCleanupDisk(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, pvc *corev1.PersistentVolumeClaim, disk string) error {
+	if !ownedByChallenge(pvc, c) && !pvcRestoredByClone(pvc, team.CloneRef) {
+		return resourceFailure("ResourceConflict", "Cannot prove the PVC was created by this team's restore")
+	}
+	ref, source := c.Status.SnapshotRef, c.Status.SourceProblem
+	if ref == nil || source == nil {
+		return resourceFailure("ResourceConflict", "Cannot prove restored PVC ownership without snapshot references")
+	}
+	volumeRef, sourceUID := ref.VolumeSnapshotRef, source.DiskPVCUID
+	if disk == "bundle" {
+		volumeRef, sourceUID = ref.BundleVolumeSnapshotRef, source.BundlePVCUID
+	}
+	if volumeRef == nil || sourceUID == "" {
+		return resourceFailure("ResourceConflict", "Cannot prove restored PVC ownership without snapshot references")
+	}
+	return r.claimTeamDisk(ctx, c, team, pvc, disk, volumeRef.Name, sourceUID, nil)
+}
+
+// 復元PVCの名前・由来・ownerを確かめてから、Challengeのownerとラベルを付ける。
+// sourceSpecがnilのときは、保存元とのストレージ設定の照合を省く。
+func (r *ProblemChallengeReconciler) claimTeamDisk(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, pvc *corev1.PersistentVolumeClaim, disk, snapshotName string, sourceUID types.UID, sourceSpec *corev1.PersistentVolumeClaimSpec) error {
+	_, vmName, pvcName := challengeTeamNames(c, team.ID)
+	ref := team.PVCRef
+	if disk == "bundle" {
+		pvcName = vmName + "-bundle"
+		ref = team.BundlePVCRef
+	}
+	if pvc.Name != pvcName || pvc.UID == sourceUID || (ref != nil && ref.UID != pvc.UID) {
 		return resourceFailure("ResourceConflict", "Team PVC identity does not match")
 	}
 	matches := false
@@ -308,7 +334,7 @@ func (r *ProblemChallengeReconciler) adoptTeamDisk(ctx context.Context, c *labv1
 	}
 	// PVCの生成はKubeVirt Restoreへ委ねる。保存元と異なるclass/modeを採用して起動しない。
 	// 元のPVCが停止後に読めなくなっても、保存済みの設定から検証できる。
-	if !equality.Semantic.DeepEqual(pvc.Spec.StorageClassName, sourcePVC.Spec.StorageClassName) || pvcVolumeMode(pvc.Spec) != pvcVolumeMode(sourcePVC.Spec) {
+	if sourceSpec != nil && (!equality.Semantic.DeepEqual(pvc.Spec.StorageClassName, sourceSpec.StorageClassName) || pvcVolumeMode(pvc.Spec) != pvcVolumeMode(*sourceSpec)) {
 		return resourceFailure("ResourceConflict", "Team PVC storage does not match the saved source PVC")
 	}
 	for _, other := range c.Status.Teams {
