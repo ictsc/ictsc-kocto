@@ -175,6 +175,85 @@ spec:
               snapshotRef:
                 description: SnapshotRefは、出題元のProblemのスナップショットを示します。
                 properties:
+                  additionalDisks:
+                    description: AdditionalDisks tracks owned snapshots such as KubeVirt
+                      backend storage during cleanup.
+                    items:
+                      description: ChallengeDiskSnapshotReference tracks a CSI snapshot
+                        and its cluster-scoped content.
+                      properties:
+                        name:
+                          minLength: 1
+                          type: string
+                        volumeSnapshotContentRef:
+                          description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
+                          properties:
+                            name:
+                              description: Nameは、参照するリソースの名前を記録します。
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: UIDは、参照するリソースのUIDを記録します。
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          - uid
+                          type: object
+                        volumeSnapshotRef:
+                          description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
+                          properties:
+                            name:
+                              description: Nameは、参照するリソースの名前を記録します。
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: UIDは、参照するリソースのUIDを記録します。
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          - uid
+                          type: object
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  bundleVolumeSnapshotContentRef:
+                    description: TeamResourceReferenceは、チーム環境を構成するリソースへの参照を表します。
+                    properties:
+                      name:
+                        description: Nameは、参照するリソースの名前を記録します。
+                        minLength: 1
+                        type: string
+                      uid:
+                        description: UIDは、参照するリソースのUIDを記録します。
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - uid
+                    type: object
+                  bundleVolumeSnapshotRef:
+                    description: |-
+                      BundleVolumeSnapshotRef and BundleVolumeSnapshotContentRef track the
+                      second disk independently, including during interrupted cleanup.
+                    properties:
+                      name:
+                        description: Nameは、参照するリソースの名前を記録します。
+                        minLength: 1
+                        type: string
+                      uid:
+                        description: UIDは、参照するリソースのUIDを記録します。
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - uid
+                    type: object
                   contentRef:
                     description: |-
                       ContentRefは、保存したVM構成とディスク一覧を持つVirtualMachineSnapshotContentを示す。
@@ -239,6 +318,14 @@ spec:
               sourceProblem:
                 description: SourceProblemは、出題元のProblemを示します
                 properties:
+                  bundlePVCUID:
+                    description: BundlePVCUID identifies the source bundle PVC, if
+                      the Problem uses one.
+                    type: string
+                  bundleSourceHash:
+                    description: BundleSourceHash fixes the bundle inputs accepted
+                      by this Challenge.
+                    type: string
                   diskPVCUID:
                     description: |-
                       DiskPVCUIDは、Challengeが受け入れた時点の作問ディスクPVCのUIDを記録します。
@@ -267,6 +354,22 @@ spec:
                 items:
                   description: ProblemChallengeTeamStatusは、各チームの問題環境の状態を表します。
                   properties:
+                    bundlePVCRef:
+                      description: BundlePVCRef identifies the team's independently
+                        restored bundle disk.
+                      properties:
+                        name:
+                          description: Nameは、参照するリソースの名前を記録します。
+                          minLength: 1
+                          type: string
+                        uid:
+                          description: UIDは、参照するリソースのUIDを記録します。
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      - uid
+                      type: object
                     cloneRef:
                       description: CloneRefは、チーム用のVirtualMachineCloneへの参照を示します。
                       properties:
@@ -900,6 +1003,13 @@ rules:
   - list
   - watch
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - kubevirt.io
   resources:
   - virtualmachineinstances
@@ -981,6 +1091,15 @@ rules:
   - snapshot.storage.k8s.io
   resources:
   - volumesnapshotcontents
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
   - volumesnapshots
   verbs:
   - delete
@@ -1257,11 +1376,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:ca808029d099472df265aa938856c9e20bb9fe695a8d6aa6f576034ac84cc9ab
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:ddd07ba0f7241f31f1cf451b942383bc1491ec93d2377d38197d7764af49fcfb
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:9efe4a69b0dcac373ec619035cceffe50894189c
+        image: ghcr.io/ictsc/ictsc-kocto:f9505f0a64149b428a5afef070abc36f0a9587c0
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
