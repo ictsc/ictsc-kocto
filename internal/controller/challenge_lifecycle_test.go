@@ -1148,6 +1148,71 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
 		Expect(f.disk().UID).To(Equal(sourceUID))
 	})
+	It("waits for restored team volumes to be released before deleting the saved snapshot", func() {
+		f := newChallengeFixture()
+		f.bootTeams()
+		// PVCが消えた後もCSIドライバーがボリュームを削除している状態を、PVを残して再現する。
+		for _, team := range f.challenge.Status.Teams {
+			Expect(team.PVCRef).NotTo(BeNil())
+			Expect(f.client.Create(ctx, &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-" + team.ID},
+				Spec: corev1.PersistentVolumeSpec{
+					Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+					AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+					ClaimRef:                      &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: f.challenge.Namespace, Name: team.PVCRef.Name, UID: team.PVCRef.UID},
+					PersistentVolumeSource:        corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "csi.example.com", VolumeHandle: "volume-" + team.ID}},
+				},
+			})).To(Succeed())
+		}
+		// 別のnamespaceで同じUIDを持つPVは、このChallengeのボリュームではない。
+		Expect(f.client.Create(ctx, &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-other"},
+			Spec: corev1.PersistentVolumeSpec{
+				Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+				ClaimRef:                      &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: "other", Name: "x", UID: f.challenge.Status.Teams[0].PVCRef.UID},
+				PersistentVolumeSource:        corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "csi.example.com", VolumeHandle: "volume-other"}},
+			},
+		})).To(Succeed())
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+		for _, team := range f.challenge.Status.Teams {
+			vmi := &virtv1.VirtualMachineInstance{}
+			if f.client.Get(ctx, types.NamespacedName{Name: team.VMRef.Name, Namespace: "default"}, vmi) == nil {
+				Expect(f.client.Delete(ctx, vmi)).To(Succeed())
+			}
+		}
+		for range 8 {
+			f.reconcileChallenge()
+		}
+		for _, team := range f.challenge.Status.Teams {
+			Expect(apierrors.IsNotFound(f.client.Get(ctx, types.NamespacedName{Name: team.PVCRef.Name, Namespace: "default"}, &corev1.PersistentVolumeClaim{}))).To(BeTrue())
+		}
+		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("CleanupPending"))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
+
+		// Retainのボリュームは自動では消えないので、残っていても待たない。
+		retained := &corev1.PersistentVolume{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: "pv-a"}, retained)).To(Succeed())
+		retained.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+		Expect(f.client.Update(ctx, retained)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
+		Expect(f.client.Delete(ctx, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-b"}})).To(Succeed())
+		for range 8 {
+			f.reconcileChallenge()
+		}
+		Expect(apierrors.IsNotFound(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{}))).To(BeTrue())
+		f.reconcile()
+		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
+	})
+
 	It("fails closed if the root PVC is replaced after the Challenge acquires the lock", func() {
 		f := newChallengeFixture()
 		f.reconcileChallenge()
