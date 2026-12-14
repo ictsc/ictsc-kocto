@@ -623,3 +623,6 @@ spec:
   imagePullPolicy: IfNotPresent
   windows: false
   silenceAutosupport: true
+  # controller の操作（作成・クローン・LUN マップ）を並行して処理する。ontap-san (iSCSI) は 26.02 で GA。
+  # false のままだと 20 チーム分のクローンが 1 つずつ処理された（2026-12-14 のベンチマーク）。
+  enableConcurrency: true
