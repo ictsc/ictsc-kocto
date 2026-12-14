@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - nodes
+  - persistentvolumes
   verbs:
   - get
   - list
@@ -171,5 +172,6 @@ rules:
   - subresources.kubevirt.io
   resources:
   - virtualmachines/start
+  - virtualmachines/stop
   verbs:
   - update

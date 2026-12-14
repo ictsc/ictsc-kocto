@@ -71,6 +71,10 @@ func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *lab
 	if pending || err != nil {
 		return r.cleanupResult(ctx, c, pending, err)
 	}
+	pending, err = r.waitTeamVolumesReleased(ctx, c)
+	if pending || err != nil {
+		return r.cleanupResult(ctx, c, pending, err)
+	}
 	if err := r.captureDeletingSnapshot(ctx, c); err != nil {
 		return r.cleanupResult(ctx, c, false, err)
 	}
@@ -325,6 +329,13 @@ func (r *ProblemChallengeReconciler) deleteTeamVM(ctx context.Context, c *labv1a
 		return false, err
 	}
 	if vmExists && vm.DeletionTimestamp.IsZero() {
+		// チームVMのディスクは削除後に残さないので、ゲストの正常終了を待たずに止める。
+		// 止められなかった場合も、VMの削除による通常の停止に任せて先へ進む。
+		if r.StopVM != nil {
+			if err := r.StopVM(ctx, vm); err != nil {
+				log.FromContext(ctx).Info("Could not force stop team VirtualMachine", "name", vm.Name, "error", err.Error())
+			}
+		}
 		if err := r.Delete(ctx, vm, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &vm.UID}); client.IgnoreNotFound(err) != nil {
 			return false, err
 		}
@@ -403,6 +414,38 @@ func (r *ProblemChallengeReconciler) deleteTeamPVCs(ctx context.Context, c *labv
 		}
 	}
 	return pending, nil
+}
+
+// PVCが消えても、CSIドライバーは復元したボリュームをまだ削除している途中のことがある。
+// ONTAPのFlexCloneなど、Snapshotを親に持つボリュームが残っている間はSnapshotを削除できず、
+// csi-snapshotterの再試行間隔が延びて数分待たされるため、チームのPVが消えるまでSnapshotの削除を始めない。
+// Retainのボリュームは自動では消えないので待たない。
+func (r *ProblemChallengeReconciler) waitTeamVolumesReleased(ctx context.Context, c *labv1alpha1.ProblemChallenge) (bool, error) {
+	claims := map[types.UID]bool{}
+	for _, team := range c.Status.Teams {
+		for _, ref := range []*labv1alpha1.TeamResourceReference{team.PVCRef, team.BundlePVCRef} {
+			if ref != nil {
+				claims[ref.UID] = true
+			}
+		}
+	}
+	if len(claims) == 0 {
+		return false, nil
+	}
+	volumes := &corev1.PersistentVolumeList{}
+	if err := r.reader().List(ctx, volumes); err != nil {
+		return false, err
+	}
+	for _, volume := range volumes.Items {
+		claim := volume.Spec.ClaimRef
+		if claim == nil || claim.Namespace != c.Namespace || !claims[claim.UID] {
+			continue
+		}
+		if volume.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // 親から子へ順に削除を確認する。CSI snapshot contentのfinalizerが消えるまで、ロックを解除しない。
