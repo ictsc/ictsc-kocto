@@ -1111,6 +1111,7 @@ rules:
   - subresources.kubevirt.io
   resources:
   - virtualmachines/start
+  - virtualmachines/stop
   verbs:
   - update
 ---
@@ -1377,11 +1378,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:6b7035814951297a2fe4fd769cfa310e90b065cc8d93d399d40398a64f55f5dc
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:01e4324f0312993f483921d8cee8037bd19b683360316fc38b7b6457f3447cea
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:9c839cddf12811f984d4ff517304dd5a87d9e69e
+        image: ghcr.io/ictsc/ictsc-kocto:bf575913a2fb08cfce77fc65be3c8f21505392ab
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
