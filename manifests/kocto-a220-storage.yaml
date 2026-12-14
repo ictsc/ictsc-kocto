@@ -1,0 +1,84 @@
+# NetApp AFF A220 (ictsc-dojima) を Trident の ontap-san (iSCSI) で使う。
+# 設計: wiki /ictsc2026/infra/problem-base/storage/ictsc-koctoから使う設計
+# clientCertificate は公開証明書 (CN=trident)。秘密鍵は Secret trident/kocto-a220-trident の
+# clientPrivateKey に入れ、Git には入れない。
+apiVersion: trident.netapp.io/v1
+kind: TridentBackendConfig
+metadata:
+  name: kocto-a220-san
+  namespace: trident
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  version: 1
+  backendName: a220-san
+  storageDriverName: ontap-san
+  sanType: iscsi
+  managementLIF: 172.18.0.34
+  svm: svm_iscsi
+  useREST: true
+  storagePrefix: kocto_
+  clientCertificate: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUNvRENDQVlnQ0NRQ2FObFVXZTJNdXVEQU5CZ2txaGtpRzl3MEJBUXNGQURBU01SQXdEZ1lEVlFRRERBZDAKY21sa1pXNTBNQjRYRFRJMk1USXhOREF3TkRnME9Gb1hEVEk1TVRJeE16QXdORGcwT0Zvd0VqRVFNQTRHQTFVRQpBd3dIZEhKcFpHVnVkRENDQVNJd0RRWUpLb1pJaHZjTkFRRUJCUUFEZ2dFUEFEQ0NBUW9DZ2dFQkFPSEpNV3krCkhXSFJHcVJORWorNWFUOUJnN0laL0h0ZGRIR1B1dis4cis1SVRpMFJiS0VCdTBBU1VldTFmSzhlTE5rdFhoZTAKNkF0RkZPSXExcUlvNGxVWERaWUhQWUJqZE1iVE1wYkZxVmZ5ck05L1BkODhxS2xMQVhzNkd2eGxsU3g5Z0lWSwpwYS9INmszbXB2c2w4UzVveFd6WCtMSFZoTWE1RDNHOFl0TUl4OTRtZmRvelRBMnVFeW9EQkpjN3dSTjVzYnNhCmkyRm8zbER4UURjZU9HdWRyaVNKUGdrMWxSdGg4ejVmblFKRXdyR3NVbDROdHl0NEFzWFZIajkvbkpJNmFwSnIKelBvUnVyRVBJNXJwQTM4aTdQbHd5WkFEWElrdWYwamNuTDV3dUdYSW9KOUMrMDc1RDVyQ0Q5dFpZVUp0d1I0dwppb2hKeVBiaWw0eVg0K3NDQXdFQUFUQU5CZ2txaGtpRzl3MEJBUXNGQUFPQ0FRRUFjUHV5RW1tcFpGN3FmR3J2CnMrTE4zZnB1UWkwZ0xqU09USCtoYXllRkFHMmZBRldSbUY2ckRJMEtiOVFzTHJBaVgxeWM2UnhDdTMyakNCbmcKZElBd2wrUzZ6U2hLRy9wU0p0Qks5WXdiNGRHVjI3THplNlVkOC9oZXU4OWx1RGZqb0hRRW9iMityRXZLWGEwYgpENFRlbzlBTDhOb05Gc3doQ1VmMU8xbTNGeHFxMjkyQnU2RERnbS9xd25XR21HUzNMbG8zanloOU9rZ0VJVlpvCkNQaVFXdDUrQitqUXdHdm9lU2FQZWdPeTRFb1dqaU1LRkxHLzBkRjd2N2ZXNjBjYXFCSG12aktpeThnNjE5bDAKWVFvT2R0Zmc2M2NneVBEOHlLY1ArRTBiNlJQUlBoU1N4T3RsL2FVSXFUQUFEWnlMbFFWeHdxYW5yV3hIOVVreQp2WWpQRFE9PQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==
+  credentials:
+    name: kocto-a220-trident
+  defaults:
+    spaceReserve: none
+    snapshotPolicy: none
+    snapshotReserve: "0"
+    splitOnClone: "false"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: kocto-a220-san
+provisioner: csi.trident.netapp.io
+parameters:
+  backendType: ontap-san
+  storagePools: "a220-san:.*"
+  csi.storage.k8s.io/fstype: ext4
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: kocto-a220-san-block
+provisioner: csi.trident.netapp.io
+parameters:
+  backendType: ontap-san
+  storagePools: "a220-san:.*"
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: kocto-a220
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: csi.trident.netapp.io
+deletionPolicy: Delete
+---
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: kocto-a220-san
+spec:
+  claimPropertySets:
+  - accessModes:
+    - ReadWriteOnce
+    volumeMode: Filesystem
+  cloneStrategy: snapshot
+---
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: kocto-a220-san-block
+spec:
+  claimPropertySets:
+  - accessModes:
+    - ReadWriteOnce
+    volumeMode: Block
+  cloneStrategy: snapshot

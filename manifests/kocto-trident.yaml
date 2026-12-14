@@ -1,0 +1,625 @@
+# Trident 26.10.2 operator (from trident-installer-26.10.2.tar.gz deploy/)
+# NetApp AFF A220 (ictsc-dojima, svm_iscsi) を ontap-san (iSCSI) で使う。
+# 認証用の Secret (trident/kocto-a220-trident) は Git に入れず、クラスタに直接作る。
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+  name: trident
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tridentorchestrators.trident.netapp.io
+spec:
+  group: trident.netapp.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+      subresources:
+        status: {}
+  names:
+    kind: TridentOrchestrator
+    listKind: TridentOrchestratorList
+    plural: tridentorchestrators
+    singular: tridentorchestrator
+    shortNames:
+      - torc
+      - torchestrator
+  scope: Cluster
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app: operator.trident.netapp.io
+  name: trident-operator
+  namespace: trident
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  creationTimestamp: null
+  labels:
+    app: operator.trident.netapp.io
+  name: trident-operator
+rules:
+  # Permissions same as Trident
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumes
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - storageclasses
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - resourcequotas
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - volumeattachments
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - volumeattachments/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots
+      - volumesnapshotclasses
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshotclasses
+    verbs:
+      - create
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots/status
+      - volumesnapshotcontents/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshotcontents
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - groupsnapshot.storage.k8s.io
+    resources:
+      - volumegroupsnapshots
+    verbs:
+      - list
+  - apiGroups:
+      - groupsnapshot.storage.k8s.io
+    resources:
+      - volumegroupsnapshotclasses
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - groupsnapshot.storage.k8s.io
+    resources:
+      - volumegroupsnapshotcontents
+    verbs:
+      - get
+      - list
+      - watch
+      - patch
+  - apiGroups:
+      - groupsnapshot.storage.k8s.io
+    resources:
+      - volumegroupsnapshotcontents/status
+    verbs:
+      - update
+  - apiGroups:
+      - csi.storage.k8s.io
+    resources:
+      - csidrivers
+      - csinodeinfos
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - csidrivers
+      - csinodes
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - apiextensions.k8s.io
+    resources:
+      - customresourcedefinitions
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - trident.netapp.io
+    resources:
+      - tridentversions
+      - tridentbackends
+      - tridentstorageclasses
+      - tridentvolumes
+      - tridentvolumepublications
+      - tridentvolumereferences
+      - tridentnodes
+      # Needed for controller UpdateStatus calls on TridentNode acknowledgements.
+      - tridentnodes/status
+      - tridenttransactions
+      - tridentsnapshots
+      - tridentbackendconfigs
+      - tridentbackendconfigs/status
+      - tridentmirrorrelationships
+      - tridentmirrorrelationships/status
+      - tridentactionmirrorupdates
+      - tridentactionmirrorupdates/status
+      - tridentsnapshotinfos
+      - tridentsnapshotinfos/status
+      - tridentgroupsnapshots
+      - tridentgroupsnapshots/status
+      - tridentactionsnapshotrestores
+      - tridentactionsnapshotrestores/status
+      - tridentnoderemediations
+      - tridentnoderemediations/status
+      - tridentnoderemediationtemplates
+      - tridentnoderemediationtemplates/status
+      - tridentvolumemoves
+      - tridentvolumemoves/status
+      - tridentprovisioners # Required for Tprov
+      - tridentprovisioners/status # Required to update Tprov's status section
+      - tridentorchestrators # Required for Torc
+      - tridentorchestrators/status # Required to update Torc's status section
+      - tridentconfigurators # Required for tconf
+      - tridentconfigurators/status # Required to update tconf's status section
+      - tridentautogrowpolicies
+      - tridentautogrowpolicies/status
+      - tridentautogrowrequestinternals
+      - tridentautogrowrequestinternals/status
+      - tridentobjectstores
+      - tridentobjectstores/status
+      - tridentbuckets
+      - tridentbucketaccesses
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  # The operator never touches COSI objects itself, but Kubernetes forbids granting permissions
+  # you do not hold, so it must carry these to write them into the trident-controller role.
+  - apiGroups:
+      - objectstorage.k8s.io
+    resources:
+      - buckets
+      - buckets/status
+      - buckets/finalizers
+      - bucketclaims
+      - bucketclaims/status
+      - bucketclaims/finalizers
+      - bucketaccesses
+      - bucketaccesses/status
+      - bucketaccesses/finalizers
+      - bucketclasses
+      - bucketaccessclasses
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - policy
+    resources:
+      - podsecuritypolicies
+    verbs:
+      - use
+    resourceNames:
+      - tridentpods
+  # Required so the operator can grant coordination.k8s.io/leases to trident-node-linux
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - create
+      - update
+      - patch
+      - delete
+  # Now Operator specific permissions
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - create
+      - patch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - daemonsets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - statefulsets
+    verbs:
+      - delete
+      - update
+      - patch
+    resourceNames:
+      - trident
+      - trident-csi
+      - trident-controller
+  - apiGroups:
+      - apps
+    resources:
+      - daemonsets
+    verbs:
+      - delete
+      - update
+      - patch
+    resourceNames:
+      - trident
+      - trident-csi
+      - trident-csi-windows
+      - trident-node-linux
+      - trident-node-windows
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+      - services
+      - serviceaccounts
+    verbs:
+      - get
+      - list
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+      - services
+    verbs:
+      - delete
+      - update
+      - patch
+    resourceNames:
+      - trident-csi
+      - trident
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    verbs:
+      - delete
+      - update
+      - patch
+    resourceNames:
+      - trident-controller
+      - trident-node-linux
+      - trident-node-windows
+      - trident-csi
+      - trident
+  - apiGroups:
+      - authorization.openshift.io
+      - rbac.authorization.k8s.io
+    resources:
+      - roles
+      - rolebindings
+      - clusterroles
+      - clusterrolebindings
+    verbs:
+      - list
+      - create
+  - apiGroups:
+      - authorization.openshift.io
+      - rbac.authorization.k8s.io
+    resources:
+      - roles
+      - rolebindings
+      - clusterroles
+      - clusterrolebindings
+    verbs:
+      - get
+      - delete
+      - update
+      - patch
+    resourceNames:
+      - trident-node-remediation-access
+      - trident-controller
+      - trident-node-linux
+      - trident-node-windows
+      - trident-csi
+      - trident
+  - apiGroups:
+      - policy
+    resources:
+      - podsecuritypolicies
+    verbs:
+      - list
+      - create
+  - apiGroups:
+      - policy
+    resources:
+      - podsecuritypolicies
+    resourceNames:
+      - tridentpods
+    verbs:
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - security.openshift.io
+    resources:
+      - securitycontextconstraints
+    verbs:
+      - get
+      - list
+      - create
+  - apiGroups:
+      - security.openshift.io
+    resources:
+      - securitycontextconstraints
+    resourceNames:
+      - trident-controller
+      - trident-node-linux
+      - trident-node-windows
+      - trident
+    verbs:
+      - delete
+      - update
+      - patch
+  - apiGroups:
+      - policy
+    resources:
+      - podsecuritypolicies
+    verbs:
+      - use
+    resourceNames:
+      - trident-controller
+      - trident-node-linux
+      - trident-node-windows
+      - tridentoperatorpods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app: operator.trident.netapp.io
+  name: trident-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trident-operator
+subjects:
+  - kind: ServiceAccount
+    name: trident-operator
+    namespace: trident
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: operator.trident.netapp.io
+  name: trident-operator
+  namespace: trident
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: operator.trident.netapp.io
+      name: trident-operator
+  template:
+    metadata:
+      labels:
+        app: operator.trident.netapp.io
+        name: trident-operator
+    spec:
+      containers:
+        - command:
+            - /trident-operator
+            - --log-level=debug
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPERATOR_NAME
+              value: trident-operator
+          image: docker.io/netapp/trident-operator:26.10.2
+          imagePullPolicy: IfNotPresent
+          name: trident-operator
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "40Mi"
+          securityContext:
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - all
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values:
+                      - arm64
+                      - amd64
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
+      serviceAccountName: trident-operator
+---
+apiVersion: trident.netapp.io/v1
+kind: TridentOrchestrator
+metadata:
+  name: trident
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  namespace: trident
+  imagePullPolicy: IfNotPresent
+  windows: false
+  silenceAutosupport: true
