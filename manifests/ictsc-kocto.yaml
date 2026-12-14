@@ -947,6 +947,7 @@ rules:
   - ""
   resources:
   - nodes
+  - persistentvolumes
   verbs:
   - get
   - list
@@ -1376,11 +1377,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:603d444a70178afd6e6a183605fd7c5e8e109b72f8c0346d232d83dbe6356469
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:6b7035814951297a2fe4fd769cfa310e90b065cc8d93d399d40398a64f55f5dc
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:ad963688c15b893b6928e64fd7fb5bb65706a7e3
+        image: ghcr.io/ictsc/ictsc-kocto:9c839cddf12811f984d4ff517304dd5a87d9e69e
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
