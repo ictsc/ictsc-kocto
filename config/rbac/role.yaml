@@ -172,5 +172,6 @@ rules:
   - subresources.kubevirt.io
   resources:
   - virtualmachines/start
+  - virtualmachines/stop
   verbs:
   - update

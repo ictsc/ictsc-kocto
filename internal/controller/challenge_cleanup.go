@@ -329,6 +329,13 @@ func (r *ProblemChallengeReconciler) deleteTeamVM(ctx context.Context, c *labv1a
 		return false, err
 	}
 	if vmExists && vm.DeletionTimestamp.IsZero() {
+		// チームVMのディスクは削除後に残さないので、ゲストの正常終了を待たずに止める。
+		// 止められなかった場合も、VMの削除による通常の停止に任せて先へ進む。
+		if r.StopVM != nil {
+			if err := r.StopVM(ctx, vm); err != nil {
+				log.FromContext(ctx).Info("Could not force stop team VirtualMachine", "name", vm.Name, "error", err.Error())
+			}
+		}
 		if err := r.Delete(ctx, vm, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &vm.UID}); client.IgnoreNotFound(err) != nil {
 			return false, err
 		}

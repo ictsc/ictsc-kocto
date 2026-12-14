@@ -56,6 +56,7 @@ type challengeFixture struct {
 	challenge  *labv1alpha1.ProblemChallenge
 	reconciler *ProblemChallengeReconciler
 	starts     map[string]int
+	stops      map[string]int
 }
 
 type deletingAfterProblemLockReader struct {
@@ -104,8 +105,11 @@ func newChallengeFixture() *challengeFixture {
 	author.client = cl
 	author.reconciler.Client = cl
 	author.reconciler.APIReader = cl
-	f := &challengeFixture{problemFixture: author, challenge: c, starts: map[string]int{}}
-	f.reconciler = &ProblemChallengeReconciler{Client: cl, APIReader: cl, Scheme: scheme, StartVM: f.start}
+	f := &challengeFixture{problemFixture: author, challenge: c, starts: map[string]int{}, stops: map[string]int{}}
+	f.reconciler = &ProblemChallengeReconciler{Client: cl, APIReader: cl, Scheme: scheme, StartVM: f.start, StopVM: func(_ context.Context, vm *virtv1.VirtualMachine) error {
+		f.stops[vm.Name]++
+		return nil
+	}}
 	return f
 }
 
@@ -1194,6 +1198,11 @@ var _ = Describe("Challenge lifecycle", func() {
 		}
 		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
 		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("CleanupPending"))
+		// チームVMはゲストの終了を待たずに1回だけ止め、作問VMには触れない。
+		for _, team := range f.challenge.Status.Teams {
+			Expect(f.stops[team.VMRef.Name]).To(Equal(1))
+		}
+		Expect(f.stops).To(HaveLen(len(f.challenge.Status.Teams)))
 		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
 		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
 

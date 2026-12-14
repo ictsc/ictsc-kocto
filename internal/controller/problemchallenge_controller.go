@@ -54,6 +54,8 @@ type ProblemChallengeReconciler struct {
 	Scheme    *runtime.Scheme
 	// 初回の起動だけをKubeVirtのstart APIへ依頼する。テストではAPIの応答を差し替える。
 	StartVM func(context.Context, *virtv1.VirtualMachine) error
+	// 削除するチームVMを、ゲストの正常終了を待たずにKubeVirtのstop APIで止める。nilなら通常の削除だけを行う。
+	StopVM func(context.Context, *virtv1.VirtualMachine) error
 	// 削除処理で残したリソースを運営者に知らせる。nilならEventを出さない。
 	Recorder events.EventRecorder
 }
@@ -65,7 +67,7 @@ type ProblemChallengeReconciler struct {
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances,verbs=get;list;watch
-// +kubebuilder:rbac:groups=subresources.kubevirt.io,resources=virtualmachines/start,verbs=update
+// +kubebuilder:rbac:groups=subresources.kubevirt.io,resources=virtualmachines/start;virtualmachines/stop,verbs=update
 // +kubebuilder:rbac:groups=snapshot.kubevirt.io,resources=virtualmachinesnapshots,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=snapshot.kubevirt.io,resources=virtualmachinesnapshotcontents;virtualmachinerestores,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=clone.kubevirt.io,resources=virtualmachineclones,verbs=get;list;watch;create;delete
@@ -403,6 +405,13 @@ func (r *ProblemChallengeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		r.StartVM = starter
 	}
+	if r.StopVM == nil {
+		stopper, err := newChallengeVMStopper(mgr.GetConfig(), r.Scheme)
+		if err != nil {
+			return err
+		}
+		r.StopVM = stopper
+	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &labv1alpha1.ProblemChallenge{}, challengeProblemIndex, func(object client.Object) []string {
 		return []string{object.(*labv1alpha1.ProblemChallenge).Spec.ProblemRef.Name}
 	}); err != nil {
@@ -421,8 +430,17 @@ func (r *ProblemChallengeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.nodeChanged)).Named("problemchallenge").Complete(r)
 }
 
-// startはkubevirt.ioの通常のリソース操作ではなく、subresources.kubevirt.ioへPUTする。
+// startとstopはkubevirt.ioの通常のリソース操作ではなく、subresources.kubevirt.ioへPUTする。
 func newChallengeVMStarter(source *rest.Config, scheme *runtime.Scheme) (func(context.Context, *virtv1.VirtualMachine) error, error) {
+	return newChallengeVMSubresource(source, scheme, "start", "{}")
+}
+
+// gracePeriodを0にすると、KubeVirtはゲストのシャットダウンを待たずにVMIを止める。
+func newChallengeVMStopper(source *rest.Config, scheme *runtime.Scheme) (func(context.Context, *virtv1.VirtualMachine) error, error) {
+	return newChallengeVMSubresource(source, scheme, "stop", `{"gracePeriod":0}`)
+}
+
+func newChallengeVMSubresource(source *rest.Config, scheme *runtime.Scheme, action, body string) (func(context.Context, *virtv1.VirtualMachine) error, error) {
 	config := rest.CopyConfig(source)
 	config.GroupVersion = &virtv1.SubresourceGroupVersions[0]
 	config.APIPath = "/apis"
@@ -433,6 +451,6 @@ func newChallengeVMStarter(source *rest.Config, scheme *runtime.Scheme) (func(co
 		return nil, err
 	}
 	return func(ctx context.Context, vm *virtv1.VirtualMachine) error {
-		return endpoint.Put().SetHeader("Content-Type", "application/json").AbsPath("/apis/subresources.kubevirt.io/v1/namespaces", vm.Namespace, "virtualmachines", vm.Name, "start").Body([]byte("{}")).Do(ctx).Error()
+		return endpoint.Put().SetHeader("Content-Type", "application/json").AbsPath("/apis/subresources.kubevirt.io/v1/namespaces", vm.Namespace, "virtualmachines", vm.Name, action).Body([]byte(body)).Do(ctx).Error()
 	}, nil
 }
