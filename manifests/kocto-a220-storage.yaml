@@ -48,6 +48,9 @@ provisioner: csi.trident.netapp.io
 parameters:
   backendType: ontap-san
   storagePools: "a220-san:.*"
+  # Block の PVC では使われない。同じ StorageClass で作る Filesystem の PVC（bundle など）に
+  # fsGroup を効かせるために要る（Trident の CSIDriver は fsGroupPolicy: ReadWriteOnceWithFSType）。
+  csi.storage.k8s.io/fstype: ext4
 reclaimPolicy: Delete
 volumeBindingMode: Immediate
 allowVolumeExpansion: true
