@@ -1197,7 +1197,10 @@ var _ = Describe("Challenge lifecycle", func() {
 			Expect(apierrors.IsNotFound(f.client.Get(ctx, types.NamespacedName{Name: team.PVCRef.Name, Namespace: "default"}, &corev1.PersistentVolumeClaim{}))).To(BeTrue())
 		}
 		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
-		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("CleanupPending"))
+		// 止まっている理由と、待っているPVが運営者に見える。
+		deleting := apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting")
+		Expect(deleting.Reason).To(Equal("WaitingForVolumeRelease"))
+		Expect(deleting.Message).To(HaveSuffix(": pv-a, pv-b"))
 		// チームVMはゲストの終了を待たずに1回だけ止め、作問VMには触れない。
 		for _, team := range f.challenge.Status.Teams {
 			Expect(f.stops[team.VMRef.Name]).To(Equal(1))
@@ -1205,6 +1208,29 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(f.stops).To(HaveLen(len(f.challenge.Status.Teams)))
 		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
 		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
+
+		// PVを確認できない間は、消えたとみなしてSnapshotの削除やロックの解除へ進まない。
+		healthy := f.client
+		failing := interceptor.NewClient(healthy.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PersistentVolumeList); ok {
+					return errors.New("temporary volume list failure")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		})
+		f.reconciler.Client, f.reconciler.APIReader = failing, failing
+		_, err := f.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.challenge)})
+		Expect(err).To(MatchError("temporary volume list failure"))
+		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+		Expect(f.problem.Status.ActiveChallenge).NotTo(BeNil())
+
+		// managerが再起動しても、保存済みの参照から同じPVを待ち続ける。
+		f.reconciler = &ProblemChallengeReconciler{Client: healthy, APIReader: healthy, Scheme: healthy.Scheme(), StartVM: f.start}
+		f.reconcileChallenge()
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("WaitingForVolumeRelease"))
+		Expect(f.snapshot().DeletionTimestamp.IsZero()).To(BeTrue())
 
 		// Retainのボリュームは自動では消えないので、残っていても待たない。
 		retained := &corev1.PersistentVolume{}
@@ -1220,6 +1246,43 @@ var _ = Describe("Challenge lifecycle", func() {
 		Expect(apierrors.IsNotFound(f.client.Get(ctx, client.ObjectKeyFromObject(f.challenge), &labv1alpha1.ProblemChallenge{}))).To(BeTrue())
 		f.reconcile()
 		Expect(f.problem.Status.ActiveChallenge).To(BeNil())
+	})
+
+	It("deletes team VMs even if they cannot be force stopped", func() {
+		f := newChallengeFixture()
+		f.bootTeams()
+		attempts := 0
+		f.reconciler.StopVM = func(context.Context, *virtv1.VirtualMachine) error {
+			attempts++
+			return errors.New("stop subresource unavailable")
+		}
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+		Expect(attempts).To(Equal(len(f.challenge.Status.Teams)))
+		for _, team := range f.challenge.Status.Teams {
+			Expect(f.client.Get(ctx, types.NamespacedName{Name: team.VMRef.Name, Namespace: "default"}, &virtv1.VirtualMachine{})).To(MatchError(apierrors.IsNotFound, "team VM removed"))
+		}
+	})
+	It("does not force stop an unrelated VMI that occupies a team name", func() {
+		f := newChallengeFixture()
+		f.bootTeams()
+		name := f.challenge.Status.Teams[0].VMRef.Name
+		vmi := &virtv1.VirtualMachineInstance{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, vmi)).To(Succeed())
+		vmi.OwnerReferences = nil
+		Expect(f.client.Update(ctx, vmi)).To(Succeed())
+		Expect(f.client.Delete(ctx, f.challenge)).To(Succeed())
+		for range 4 {
+			f.reconcileChallenge()
+		}
+		Expect(f.stops).NotTo(HaveKey(name))
+		Expect(f.client.Get(ctx, client.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+		Expect(apiMeta.FindStatusCondition(f.challenge.Status.Conditions, "Deleting").Reason).To(Equal("ResourceConflict"))
+	})
+	It("summarizes long lists of unreleased volumes", func() {
+		Expect(volumeReleaseMessage([]string{"a", "b", "c", "d", "e"})).To(HaveSuffix(": a, b, c and 2 more"))
 	})
 
 	It("fails closed if the root PVC is replaced after the Challenge acquires the lock", func() {

@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - nodes
-  - persistentvolumes
   verbs:
   - get
   - list
@@ -25,6 +24,12 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - list
 - apiGroups:
   - ""
   resources:
