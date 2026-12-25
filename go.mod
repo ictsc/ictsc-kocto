@@ -52,7 +52,7 @@ require (
 	github.com/go-openapi/swag/typeutils v0.30.1 // indirect
 	github.com/go-openapi/swag/yamlutils v0.30.1 // indirect
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
-	github.com/google/cel-go v0.29.2 // indirect
+	github.com/google/cel-go v0.30.0 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/pprof v0.0.0-20261211224611-a146631e369a // indirect
