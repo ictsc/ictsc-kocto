@@ -481,7 +481,7 @@ network:
 - bundleを使うProblemだけが対象です。`problemNumber`の追加と削除はProblemの作成後にはできません。`access`はbundleの生成が始まると変更できません。
 - `problemNumber`の値は出題中でなければ変更できます。作問VMには再起動後に反映されます。
 - 作問VMにだけ、インターネットに出るNICが付きます。
-- `--access-bridge`がないと、`problemNumber`を指定したProblemはbundleを作る前に止まります。
+- `--access-bridge`がないと、`problemNumber`を指定したProblemの準備は進みません。起動済みの作問VMは動いたままです。
 - 出題を始めたときの設定はProblemChallengeの`status.accessNetwork`に残り、出題中は変わりません。flagの変更は次の出題から反映されます。
 
 | flag | 既定値 | 内容 |

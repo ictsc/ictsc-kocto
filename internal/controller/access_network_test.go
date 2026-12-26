@@ -82,8 +82,16 @@ func TestNumberedProblemWaitsForFlags(t *testing.T) {
 	expectWaiting("AccessBundleRequired")
 	f.reconciler.BundleBuilderImage = builder
 	startBundle(f)
+	f.reconciler.Access = accessnet.Config{}
+	expectWaiting("AccessNetworkDisabled")
+	f.reconciler.Access = cfg
 	finishBundle(f)
-	Expect(f.vm().Spec.Template.Spec.Networks).To(HaveLen(2))
+	vm := f.vm()
+	Expect(vm.Spec.Template.Spec.Networks).To(HaveLen(2))
+	f.reconciler.Access = accessnet.Config{}
+	f.reconcile()
+	Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("AccessNetworkDisabled"))
+	Expect(f.vm().ResourceVersion).To(Equal(vm.ResourceVersion))
 }
 
 func TestAuthorAccess(t *testing.T) {

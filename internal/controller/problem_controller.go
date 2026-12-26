@@ -111,7 +111,10 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if problem.Status.ActiveChallenge != nil {
 		return r.haltLockedProblem(ctx, problem, vm, vmErr)
 	}
-	active := r.Access.Enabled() && problem.Spec.ProblemNumber != nil
+	if problem.Spec.ProblemNumber != nil && !r.Access.Enabled() {
+		return r.problemState(ctx, problem, "AccessNetworkDisabled", "problemNumber requires the manager to run with --access-bridge", false, false, nil, nil)
+	}
+	active := problem.Spec.ProblemNumber != nil
 	generation := problem.Generation
 	if active {
 		if _, err := r.Access.Attach(int(*problem.Spec.ProblemNumber), r.Access.AuthorTeam, len(problem.Spec.Access)-1); err != nil {
@@ -129,13 +132,8 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 	// bundleなしのディスクは後から変換できないため、設定が足りないうちは何も作らない。
-	if problem.Spec.ProblemNumber != nil && problem.Status.BundleRef == nil {
-		if !r.Access.Enabled() {
-			return r.problemState(ctx, problem, "AccessNetworkDisabled", "problemNumber requires the manager to run with --access-bridge", false, false, nil, nil)
-		}
-		if r.BundleBuilderImage == "" {
-			return r.problemState(ctx, problem, "AccessBundleRequired", "problemNumber requires the manager to run with --bundle-builder-image", false, false, nil, nil)
-		}
+	if active && problem.Status.BundleRef == nil && r.BundleBuilderImage == "" {
+		return r.problemState(ctx, problem, "AccessBundleRequired", "problemNumber requires the manager to run with --bundle-builder-image", false, false, nil, nil)
 	}
 	// Bundle builds are asynchronous; no VM is created before the writer finishes.
 	if ready, result, err := r.ensureProblemBundle(ctx, problem, vmErr == nil); err != nil || !ready {
