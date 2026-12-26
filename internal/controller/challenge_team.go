@@ -241,16 +241,12 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 		team.BundlePVCRef = resourceRef(bundlePVC)
 	}
 	if p.Spec.ProblemNumber != nil {
-		ready, err := r.ensureTeamAccess(ctx, p, c, team, vm, initialAdoption)
-		if err != nil {
+		if err := r.ensureTeamAccess(ctx, p, c, team.ID, vm, initialAdoption); err != nil {
 			if failure, ok := err.(*challengeResourceError); ok {
 				failTeam(c, team, failure.reason, failure.message)
 				return nil
 			}
 			return err
-		}
-		if !ready {
-			return nil
 		}
 	}
 	if initialAdoption {

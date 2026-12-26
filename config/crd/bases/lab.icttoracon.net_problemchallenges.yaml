@@ -102,6 +102,31 @@ spec:
           status:
             description: statusには、コントローラーが確認した現在の状態が入ります。
             properties:
+              accessNetwork:
+                description: |-
+                  AccessNetworkは、出題を始めたときの参加者向けネットワークの設定を示す。
+                  managerの設定が変わっても、出題中はこの値を使い続ける。
+                properties:
+                  bridge:
+                    description: Bridgeは参加者向けVLANを通すノード上のブリッジ名。
+                    type: string
+                  teamNameservers:
+                    description: TeamNameserversはチームVMに配るDNSサーバー。空ならゲートウェイを配る。
+                    items:
+                      type: string
+                    type: array
+                  vlanBase:
+                    description: VLANBaseとVLANTeamStrideは、VLAN IDの式の値。
+                    format: int32
+                    type: integer
+                  vlanTeamStride:
+                    format: int32
+                    type: integer
+                required:
+                - bridge
+                - vlanBase
+                - vlanTeamStride
+                type: object
               conditions:
                 description: |-
                   Conditionsは、ProblemChallengeの状態を種類ごとに表します。

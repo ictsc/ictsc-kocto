@@ -242,12 +242,18 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 		return nil, false, result, e
 	}
 	if p.Status.ActiveChallenge == nil {
-		// ロック後に設定が変わっても、出題中の処理を止めない。
-		if r.Access.Enabled() && p.Spec.ProblemNumber != nil {
+		var accessNetwork *labv1alpha1.AccessNetworkStatus
+		if p.Spec.ProblemNumber != nil {
+			if !r.Access.Enabled() {
+				challengeCondition(c, "Accepted", false, "AccessNetworkDisabled", "The manager runs without --access-bridge")
+				result, e := r.waitChallenge(ctx, c, "AccessNetworkDisabled", "The manager runs without --access-bridge", false)
+				return nil, false, result, e
+			}
 			if err := validateTeams(r.Access, p, c); err != nil {
 				result, e := r.waitChallenge(ctx, c, "InvalidTeamNumbers", err.Error(), false)
 				return nil, false, result, e
 			}
+			accessNetwork = recordAccessNetwork(r.Access)
 		}
 		if !p.DeletionTimestamp.IsZero() {
 			challengeCondition(c, "Accepted", false, "ProblemDeleting", "Do not accept a Problem being deleted")
@@ -267,7 +273,7 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 			result, e := r.waitChallenge(ctx, c, "ProblemNotReady", "Waiting for the author VM and disk", false)
 			return nil, false, result, e
 		}
-		if c.Status.SourceProblem == nil || c.Status.SourceProblem.DiskPVCUID == "" {
+		if c.Status.SourceProblem == nil || c.Status.SourceProblem.DiskPVCUID == "" || !equality.Semantic.DeepEqual(c.Status.AccessNetwork, accessNetwork) {
 			if p.Status.DiskRef == nil || p.Status.DiskRef.PVCUID == "" {
 				return nil, false, ctrl.Result{Requeue: true}, nil
 			}
@@ -279,6 +285,7 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 				}
 			}
 			c.Status.SourceProblem.DiskPVCUID = p.Status.DiskRef.PVCUID
+			c.Status.AccessNetwork = accessNetwork
 			if err := r.saveChallenge(ctx, c); err != nil {
 				return nil, false, ctrl.Result{}, err
 			}

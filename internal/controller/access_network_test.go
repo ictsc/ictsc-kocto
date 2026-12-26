@@ -169,71 +169,13 @@ func TestTeamAccess(t *testing.T) {
 	g.bootTeams()
 	_, teamVM, _ := challengeTeamNames(g.challenge, "a")
 	checkNAD(g.client, nadName(teamVM, 0), 1110)
-	Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Teams[0].Conditions, "AccessAttached")).To(BeTrue())
 	key := client.ObjectKey{Name: teamVM, Namespace: "default"}
-	before := &virtv1.VirtualMachine{}
-	Expect(g.client.Get(ctx, key, before)).To(Succeed())
-	g.reconciler.Access.TeamNameservers = []string{"::1"}
-	g.reconcileChallenge()
-	g.reconciler.Access.Bridge = ""
-	g.reconcileChallenge()
-	after := &virtv1.VirtualMachine{}
-	Expect(g.client.Get(ctx, key, after)).To(Succeed())
-	Expect(after.Spec).To(Equal(before.Spec))
-	Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Teams[0].Conditions, "Ready")).To(BeTrue())
-
-	g.reconciler.Access = cfg
-	after.Spec.Template.Spec.Networks[0].Multus.NetworkName = nadName(author.Name, 0)
-	Expect(g.client.Update(ctx, after)).To(Succeed())
+	vm := &virtv1.VirtualMachine{}
+	Expect(g.client.Get(ctx, key, vm)).To(Succeed())
+	vm.Spec.Template.Spec.Networks[0].Multus.NetworkName = nadName(author.Name, 0)
+	Expect(g.client.Update(ctx, vm)).To(Succeed())
 	g.reconcileChallenge()
 	Expect(apiMeta.FindStatusCondition(g.challenge.Status.Teams[0].Conditions, "Failed").Reason).To(Equal("ResourceConflict"))
-}
-
-func TestAccessConfigChangesDuringChallenge(t *testing.T) {
-	cfg := accessFixtureConfig(t)
-	tooHigh, reserved := cfg, cfg
-	tooHigh.VLANBase = 4090
-	reserved.AuthorTeam = 1
-	for name, tc := range map[string]struct {
-		before, after accessnet.Config
-		numbers       []*int32
-	}{
-		"invalid VLAN":          {cfg, tooHigh, []*int32{new(int32(1)), new(int32(2))}},
-		"reserved team number":  {cfg, reserved, []*int32{new(int32(1)), new(int32(2))}},
-		"enabled after locking": {accessnet.Config{}, cfg, []*int32{nil, nil}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			RegisterTestingT(t)
-			g := newChallengeFixture()
-			numbered(g.problemFixture)
-			g.reconciler.Access = tc.before
-			for i, number := range tc.numbers {
-				g.challenge.Spec.Teams[i].TeamNumber = number
-			}
-			Expect(g.client.Update(ctx, g.challenge)).To(Succeed())
-			g.enableBundle()
-			g.bootTeams()
-			_, teamVM, _ := challengeTeamNames(g.challenge, "a")
-			key := client.ObjectKey{Name: teamVM, Namespace: "default"}
-			before, after := &virtv1.VirtualMachine{}, &virtv1.VirtualMachine{}
-			Expect(g.client.Get(ctx, key, before)).To(Succeed())
-
-			g.reconciler.Access = tc.after
-			g.reconcileChallenge()
-			Expect(g.client.Get(ctx, key, after)).To(Succeed())
-			Expect(after.Spec).To(Equal(before.Spec))
-			Expect(apiMeta.FindStatusCondition(g.challenge.Status.Conditions, "Ready").Reason).NotTo(Equal("InvalidTeamNumbers"))
-			for _, team := range g.challenge.Status.Teams {
-				Expect(apiMeta.IsStatusConditionTrue(team.Conditions, "Failed")).To(BeFalse())
-				Expect(apiMeta.IsStatusConditionTrue(team.Conditions, "Ready")).To(BeTrue())
-			}
-
-			// 設定に誤りがあっても、ロック中の作問VMの処理は止めない。
-			g.problemFixture.reconciler.Access = tooHigh
-			g.reconcile()
-			Expect(apiMeta.FindStatusCondition(g.problem.Status.Conditions, "VMReady").Reason).NotTo(Equal("InvalidAccessNetwork"))
-		})
-	}
 }
 
 func TestAccessNetworkDisabled(t *testing.T) {
@@ -272,54 +214,61 @@ func TestProblemNumberOrder(t *testing.T) {
 	Expect(user(other)).To(Equal("NetworkAttachmentDefinition default/vm-net-0"))
 }
 
-func TestDuplicateTeamsAfterEnabling(t *testing.T) {
+// チームaは起動済み、チームbは起動前の状態で設定を変える。
+func TestAccessNetworkFixedDuringChallenge(t *testing.T) {
 	cfg := accessFixtureConfig(t)
-	g := newChallengeFixture()
-	numbered(g.problemFixture)
-	for i := range g.challenge.Spec.Teams {
-		g.challenge.Spec.Teams[i].TeamNumber = new(int32(1))
-	}
-	Expect(g.client.Update(ctx, g.challenge)).To(Succeed())
-	g.enableBundle()
-	g.reconcileChallenge()
-	Expect(g.client.Get(ctx, client.ObjectKeyFromObject(g.problem), g.problem)).To(Succeed())
-	Expect(g.problem.Status.ActiveChallenge).NotTo(BeNil())
-	g.reconciler.Access = cfg
-	g.bootTeams()
-	for _, team := range g.challenge.Status.Teams {
-		_, name, _ := challengeTeamNames(g.challenge, team.ID)
-		vm := &virtv1.VirtualMachine{}
-		Expect(g.client.Get(ctx, client.ObjectKey{Name: name, Namespace: "default"}, vm)).To(Succeed())
-		Expect(vm.Spec.Template.Spec.Networks).To(BeEmpty())
-		Expect(apiMeta.IsStatusConditionTrue(team.Conditions, "Ready")).To(BeTrue())
-		Expect(apiMeta.FindStatusCondition(team.Conditions, "AccessAttached").Reason).To(Equal("TeamNumberConflict"))
+	shifted := cfg
+	shifted.VLANBase = 1100
+	shifted.TeamNameservers = []string{"192.0.2.1"}
+	Expect(shifted.Validate()).To(Succeed())
+	for name, after := range map[string]accessnet.Config{"shifted": shifted, "disabled": {}} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+			g := newChallengeFixture()
+			numbered(g.problemFixture)
+			g.reconciler.Access = cfg
+			g.challenge.Spec.Teams[0].TeamNumber = new(int32(1))
+			g.challenge.Spec.Teams[1].TeamNumber = new(int32(2))
+			Expect(g.client.Update(ctx, g.challenge)).To(Succeed())
+			g.enableBundle()
+			g.quiesce()
+			g.finishSnapshot()
+			g.finishClone("a")
+			g.reconcileChallenge()
+			g.reconcileChallenge()
+			Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Teams[0].Conditions, "Ready")).To(BeTrue())
+			Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Teams[1].Conditions, "Started")).To(BeFalse())
+
+			g.reconciler.Access = after
+			g.finishClone("b")
+			g.reconcileChallenge()
+			g.reconcileChallenge()
+			Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Conditions, "Ready")).To(BeTrue())
+			for id, vlan := range map[string]int{"a": 1110, "b": 1210} {
+				_, vmName, _ := challengeTeamNames(g.challenge, id)
+				checkNAD(g.client, nadName(vmName, 0), vlan)
+				vm := &virtv1.VirtualMachine{}
+				Expect(g.client.Get(ctx, client.ObjectKey{Name: vmName, Namespace: "default"}, vm)).To(Succeed())
+				Expect(vm.Spec.Template.Spec.DNSConfig.Nameservers).To(Equal([]string{"192.168.10.254"}))
+			}
+		})
 	}
 }
 
-func TestInvalidTeamDoesNotBlockOthers(t *testing.T) {
+func TestChallengeWaitsForAccessNetwork(t *testing.T) {
 	cfg := accessFixtureConfig(t)
 	g := newChallengeFixture()
 	numbered(g.problemFixture)
-	g.reconciler.Access = cfg
-	g.challenge.Spec.Teams[0].TeamNumber = new(int32(30))
-	g.challenge.Spec.Teams[1].TeamNumber = new(int32(1))
+	g.challenge.Spec.Teams[0].TeamNumber = new(int32(1))
+	g.challenge.Spec.Teams[1].TeamNumber = new(int32(2))
 	Expect(g.client.Update(ctx, g.challenge)).To(Succeed())
 	g.enableBundle()
 	g.reconcileChallenge()
-	g.reconciler.Access.VLANBase = 2000
-	g.bootTeams()
-
-	first, second := g.challenge.Status.Teams[0], g.challenge.Status.Teams[1]
-	Expect(apiMeta.FindStatusCondition(first.Conditions, "Ready").Reason).To(Equal("InvalidAccessNetwork"))
-	Expect(apiMeta.IsStatusConditionTrue(first.Conditions, "Failed")).To(BeFalse())
-	Expect(apiMeta.IsStatusConditionTrue(second.Conditions, "Ready")).To(BeTrue())
-
+	Expect(apiMeta.FindStatusCondition(g.challenge.Status.Conditions, "Accepted").Reason).To(Equal("AccessNetworkDisabled"))
+	Expect(g.client.Get(ctx, client.ObjectKeyFromObject(g.problem), g.problem)).To(Succeed())
+	Expect(g.problem.Status.ActiveChallenge).To(BeNil())
 	g.reconciler.Access = cfg
-	g.reconcileChallenge()
-	g.reconcileChallenge()
-	first = g.challenge.Status.Teams[0]
-	Expect(apiMeta.IsStatusConditionTrue(first.Conditions, "Ready")).To(BeTrue())
-	Expect(apiMeta.IsStatusConditionTrue(first.Conditions, "AccessAttached")).To(BeTrue())
-	_, name, _ := challengeTeamNames(g.challenge, first.ID)
-	checkNAD(g.client, nadName(name, 0), 4010)
+	g.bootTeams()
+	Expect(g.challenge.Status.AccessNetwork.VLANBase).To(Equal(int32(1000)))
+	Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Conditions, "Ready")).To(BeTrue())
 }

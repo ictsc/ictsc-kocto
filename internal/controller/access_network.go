@@ -26,23 +26,18 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 	virtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	lab "github.com/ictsc/ictsc-kocto/api/v1alpha1"
 	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 )
 
-const (
-	problemNumberLabel      = "lab.icttoracon.net/problem-number"
-	accessAttachedCondition = "AccessAttached"
-)
+const problemNumberLabel = "lab.icttoracon.net/problem-number"
 
 var nadGVK = schema.GroupVersionKind{Group: "k8s.cni.cncf.io", Version: "v1", Kind: "NetworkAttachmentDefinition"}
 
@@ -225,96 +220,52 @@ func validateTeams(cfg accessnet.Config, p *lab.Problem, c *lab.ProblemChallenge
 	return cfg.ValidateTeams(numbers)
 }
 
+// recordAccessNetworkは、出題中に使う設定をflagから写す。
+func recordAccessNetwork(c accessnet.Config) *lab.AccessNetworkStatus {
+	return &lab.AccessNetworkStatus{
+		Bridge: c.Bridge, VLANBase: int32(c.VLANBase), VLANTeamStride: int32(c.VLANTeamStride),
+		TeamNameservers: slices.Clone(c.TeamNameservers),
+	}
+}
+
 // ensureTeamAccessは、チームVMを作問用のネットワークからチームのネットワークへ切り替える。
-// 設定が直るまでこのチームの起動を待つときはfalseを返す。
-func (r *ProblemChallengeReconciler) ensureTeamAccess(ctx context.Context, p *lab.Problem, c *lab.ProblemChallenge, team *lab.ProblemChallengeTeamStatus, vm *virtv1.VirtualMachine, initial bool) (bool, error) {
-	spec := &vm.Spec.Template.Spec
-	if !initial {
-		connected := false
-		for i, n := range spec.Networks {
-			if n.Multus == nil {
-				continue
-			}
-			connected = true
-			if i >= len(p.Spec.Access) || n.Multus.NetworkName != nadName(vm.Name, i) {
-				return false, resourceFailure("ResourceConflict", "Team VM references another network")
-			}
-		}
-		if !connected {
-			if apiMeta.FindStatusCondition(team.Conditions, accessAttachedCondition) == nil {
-				teamCondition(c, team, accessAttachedCondition, false, "NotAttached", "The team VM was started without access networks")
-			}
-			return true, nil
-		}
+func (r *ProblemChallengeReconciler) ensureTeamAccess(ctx context.Context, p *lab.Problem, c *lab.ProblemChallenge, id string, vm *virtv1.VirtualMachine, initial bool) error {
+	recorded := c.Status.AccessNetwork
+	index := slices.IndexFunc(c.Spec.Teams, func(t lab.ProblemChallengeTeamSpec) bool { return t.ID == id })
+	if recorded == nil || index < 0 || c.Spec.Teams[index].TeamNumber == nil {
+		return resourceFailure("AccessNetworkMissing", "The Challenge has no recorded access network for this team")
 	}
-	number, reason, message := r.teamNumber(c, team.ID, initial)
-	if reason != "" {
-		if initial {
-			dropAuthorNetworks(p, spec)
-			teamCondition(c, team, accessAttachedCondition, false, reason, message)
-		}
-		return true, nil
+	if !initial && !usesTeamNetworks(vm, len(p.Spec.Access)) {
+		return resourceFailure("ResourceConflict", "Team VM references another network")
 	}
-	last, err := r.Access.Attach(int(*p.Spec.ProblemNumber), number, len(p.Spec.Access)-1)
+	number := int(*c.Spec.Teams[index].TeamNumber)
+	config := accessnet.Config{Bridge: recorded.Bridge, VLANBase: int(recorded.VLANBase), VLANTeamStride: int(recorded.VLANTeamStride)}
+	last, err := config.Attach(int(*p.Spec.ProblemNumber), number, len(p.Spec.Access)-1)
 	if err != nil {
-		// 設定の誤りは直せるため、チームを失敗にしない。起動済みなら今のNADを使い続ける。
-		if initial {
-			teamCondition(c, team, "Ready", false, "InvalidAccessNetwork", err.Error())
-			return false, nil
-		}
-		logf.FromContext(ctx).Error(err, "Keeping the current access networks", "team", team.ID)
-		return true, nil
+		return resourceFailure("InvalidAccessNetwork", err.Error())
 	}
-	if err := ensureNADs(ctx, r.reader(), r.Client, r.Access, nadTarget{p, challengeOwner(c), challengeLabels(c, team.ID), vm.Name, number}); err != nil {
-		return false, err
+	if err := ensureNADs(ctx, r.reader(), r.Client, config, nadTarget{p, challengeOwner(c), challengeLabels(c, id), vm.Name, number}); err != nil {
+		return err
 	}
 	if initial {
-		servers := r.Access.TeamNameservers
+		servers := recorded.TeamNameservers
 		if len(servers) == 0 {
 			servers = []string{last.Gateway.String()}
 		}
 		setAccessNICs(vm, len(p.Spec.Access), servers, false)
 	}
-	teamCondition(c, team, accessAttachedCondition, true, "Attached", "The team VM uses its access networks")
-	return true, nil
+	return nil
 }
 
-// teamNumberは、NICを付けられないときに理由を返す。番号の重複は、起動前にだけ確かめる。
-func (r *ProblemChallengeReconciler) teamNumber(c *lab.ProblemChallenge, id string, initial bool) (number int, reason, message string) {
-	if !r.Access.Enabled() {
-		return 0, "AccessNetworkDisabled", "The manager runs without --access-bridge"
+func usesTeamNetworks(vm *virtv1.VirtualMachine, count int) bool {
+	networks := vm.Spec.Template.Spec.Networks
+	if len(networks) != count {
+		return false
 	}
-	for _, t := range c.Spec.Teams {
-		if t.ID != id || t.TeamNumber == nil {
-			continue
-		}
-		if initial && teamNumberConflicts(r.Access, c, *t.TeamNumber) {
-			return 0, "TeamNumberConflict", fmt.Sprintf("Team number %d is not unique or is reserved for authoring", *t.TeamNumber)
-		}
-		return int(*t.TeamNumber), "", ""
-	}
-	return 0, "TeamNumberMissing", "The team has no teamNumber"
-}
-
-func teamNumberConflicts(cfg accessnet.Config, c *lab.ProblemChallenge, number int32) bool {
-	uses := 0
-	for _, t := range c.Spec.Teams {
-		if t.TeamNumber != nil && *t.TeamNumber == number {
-			uses++
+	for i, n := range networks {
+		if n.Multus == nil || n.Multus.NetworkName != nadName(vm.Name, i) {
+			return false
 		}
 	}
-	return uses > 1 || int(number) == cfg.AuthorTeam
-}
-
-// dropAuthorNetworksは、無効化前のスナップショットから作問用ネットワークを引き継がないようにする。
-func dropAuthorNetworks(p *lab.Problem, spec *virtv1.VirtualMachineInstanceSpec) {
-	author, _ := problemResourceNames(p)
-	if len(spec.Networks) == 0 || spec.Networks[0].Multus == nil || spec.Networks[0].Multus.NetworkName != nadName(author, 0) {
-		return
-	}
-	spec.Networks = nil
-	spec.Domain.Devices.Interfaces = nil
-	spec.Hostname = ""
-	spec.DNSPolicy = ""
-	spec.DNSConfig = nil
+	return true
 }
