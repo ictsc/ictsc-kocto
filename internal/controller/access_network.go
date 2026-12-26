@@ -134,7 +134,7 @@ func ensureNADs(ctx context.Context, reader client.Reader, w client.Writer, c ac
 		} else if err != nil {
 			return err
 		} else if ref := metav1.GetControllerOf(obj); ref == nil || ref.UID != owner.UID || ref.Kind != owner.Kind || ref.Name != owner.Name || ref.APIVersion != owner.APIVersion || obj.GetDeletionTimestamp() != nil {
-			return resourceFailure("ResourceConflict", "NetworkAttachmentDefinition "+name+" is occupied")
+			return resourceFailure("AccessNetworkConflict", "NetworkAttachmentDefinition "+name+" is occupied")
 		}
 		current, _, _ := unstructured.NestedString(obj.Object, "spec", "config")
 		if current == config && maps.Equal(obj.GetLabels(), labels) {
