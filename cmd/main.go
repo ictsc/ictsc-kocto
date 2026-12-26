@@ -224,6 +224,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.ProblemChallengeReconciler{
+		Access:    access,
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),

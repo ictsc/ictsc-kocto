@@ -43,12 +43,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 	"github.com/ictsc/ictsc-kocto/internal/bundle"
 )
 
 // ProblemChallengeReconcilerはロック、保存、チーム展開、削除を進める。
 // 競技用VMはHA対象にせず、初回起動後の障害や消失では自動復旧しない。
 type ProblemChallengeReconciler struct {
+	Access accessnet.Config
 	client.Client
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
@@ -130,7 +132,7 @@ func (r *ProblemChallengeReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	allReady := true
 	for index := range c.Status.Teams {
-		if err := r.reconcileTeam(ctx, c, &c.Status.Teams[index], snapshot); err != nil {
+		if err := r.reconcileTeam(ctx, c, &c.Status.Teams[index], snapshot, problem); err != nil {
 			return ctrl.Result{}, err
 		}
 		allReady = allReady && apiMeta.IsStatusConditionTrue(c.Status.Teams[index].Conditions, "Ready")
@@ -240,6 +242,13 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 		return nil, false, result, e
 	}
 	if p.Status.ActiveChallenge == nil {
+		// ロック後に設定が変わっても、出題中の処理を止めない。
+		if r.Access.Enabled() && p.Spec.ProblemNumber != nil {
+			if err := validateTeams(r.Access, p, c); err != nil {
+				result, e := r.waitChallenge(ctx, c, "InvalidTeamNumbers", err.Error(), false)
+				return nil, false, result, e
+			}
+		}
 		if !p.DeletionTimestamp.IsZero() {
 			challengeCondition(c, "Accepted", false, "ProblemDeleting", "Do not accept a Problem being deleted")
 			result, e := r.waitChallenge(ctx, c, "ProblemDeleting", "Do not accept a Problem being deleted", false)

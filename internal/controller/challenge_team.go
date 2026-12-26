@@ -59,7 +59,7 @@ func failTeam(c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChalleng
 }
 
 // 初回はCloneの完了と復元PVCを確認して起動する。失敗済みチームは次のReconcileでも復旧しない。
-func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, snapshot *snapshotv1.VirtualMachineSnapshot) error {
+func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, snapshot *snapshotv1.VirtualMachineSnapshot, p *labv1alpha1.Problem) error {
 	if apiMeta.IsStatusConditionTrue(team.Conditions, "Failed") {
 		return nil
 	}
@@ -239,6 +239,19 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 			return err
 		}
 		team.BundlePVCRef = resourceRef(bundlePVC)
+	}
+	if p.Spec.ProblemNumber != nil {
+		ready, err := r.ensureTeamAccess(ctx, p, c, team, vm, initialAdoption)
+		if err != nil {
+			if failure, ok := err.(*challengeResourceError); ok {
+				failTeam(c, team, failure.reason, failure.message)
+				return nil
+			}
+			return err
+		}
+		if !ready {
+			return nil
+		}
 	}
 	if initialAdoption {
 		if err := controllerutil.SetControllerReference(c, vm, r.Scheme); err != nil {
