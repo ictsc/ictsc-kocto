@@ -306,6 +306,48 @@ limitations under the License.
 Flatcarはbundleをroot側へ取り込み、Containerlabを起動します。ゲストの外部ネットワーク接続は不要です。
 サンプルは [lab_v1alpha1_problem_bundle.yaml](config/samples/lab_v1alpha1_problem_bundle.yaml) を使います。
 
+bundleを作ってから作問VMを起動するまでの流れです。
+
+```mermaid
+flowchart TD
+  P["Problem を作成<br/>spec.source: repository / commitHash / directory / topologyFile"]
+  REF["status.bundleRef を記録<br/>sourceHash・builderImage・StorageClass"]
+  PVC["bundle PVC<br/>Filesystem・RWO"]
+  ROOT["root PVC<br/>machine.image.containerDisk の Flatcar を取り込み<br/>容量は machine.disk（14Gi 以上）"]
+
+  subgraph JOB["bundle builder Job（--bundle-builder-image）"]
+    G["Git から commit を取得<br/>公開 GitHub HTTPS・40桁の SHA"]
+    S["lab を組み立てる<br/>topology を /opt/kocto/lab/topology.clab.yml へ<br/>bind などの相対パスを補正"]
+    Q["コンテナイメージ込みの<br/>bundle.qcow2 を作る"]
+    R["raw に変換して<br/>PVC の disk.img に保存（6Gi まで）"]
+    G --> S --> Q --> R
+  end
+
+  W["Job 完了・PVC Bound・<br/>writer Pod の解放を確認"]
+  VM["作問 VM<br/>vda = root（読み書き）<br/>vdb = bundle（読み取り専用）"]
+
+  P --> REF --> PVC --> G
+  R --> W --> ROOT --> VM
+```
+
+VMの起動後、ゲストの中では次のように進みます。ラボのファイルとDockerのデータはroot側にあるため、
+bundleが読み取り専用でもゲスト内の設定変更はできます。
+
+```mermaid
+flowchart LR
+  B["vdb = bundle<br/>読み取り専用"]
+  L["root の /opt/kocto/lab<br/>lab のファイル"]
+  D["root の Docker<br/>コンテナイメージ"]
+  C["kocto-clab<br/>Containerlab を起動"]
+  N["問題のノード<br/>（コンテナ）"]
+
+  B -- "kocto-bundle が取り込む" --> L
+  B -- "kocto-bundle が取り込む" --> D
+  L --> C
+  D --> C
+  C --> N
+```
+
 現在の入力条件は次のとおりです。
 
 - 公開GitHub HTTPSリポジトリと完全な小文字40桁のcommit SHAを指定します。submodule、Git LFS、symlink、Ansibleは未対応です。
@@ -323,7 +365,32 @@ bundle付きProblemのProblemChallengeは、作問VM停止後にrootとbundleの
 チームごとに独立したPVCへ復元します。bundleディスクはゲストから読み取り専用です。
 両ディスクに対応したCSI Snapshotとストレージ容量が必要です。ChallengeのReadyはVMの状態を示し、
 ゲスト内のContainerlab展開や通信の成功までは保証しません。Challenge削除時はチームVM・PVCと
-Snapshotの削除を確認してから作問側のロックを解除します。
+Snapshotの削除を確認してから作問側のロックを解除します。チームのPVが残っている間はSnapshotを削除せず、
+`Deleting` conditionのreasonを `WaitingForVolumeRelease` にして、待っているPV名をmessageに示します。
+長く続く場合は、そのPVのEventとCSIドライバーのログを確認してください。
+
+```mermaid
+flowchart TD
+  A["作問 VM<br/>root + bundle"]
+  SNAP["VirtualMachineSnapshot<br/>root と bundle の両方を保存"]
+  T1["team-a<br/>root PVC + bundle PVC"]
+  T2["team-b<br/>root PVC + bundle PVC"]
+  TN["…"]
+  V1["team-a の VM"]
+  V2["team-b の VM"]
+  DEL["Challenge を削除<br/>チーム VM を強制停止して削除 → PVC を削除<br/>→ PV の削除を待つ（Retain は待たない）→ Snapshot を削除"]
+  BACK["ロックを外して<br/>作問 VM を再開"]
+
+  A -- "ロックして停止" --> SNAP
+  SNAP -- "チームごとに復元" --> T1
+  SNAP --> T2
+  SNAP --> TN
+  T1 --> V1
+  T2 --> V2
+  V1 -.-> DEL
+  V2 -.-> DEL
+  DEL --> BACK
+```
 
 同じnamespaceの `offline-containerlab` を２チームへ展開する例です。`nodeSelector` は実際に
 KubeVirt VMを配置できるNodeのラベルへ変更してください。作問VMはChallengeのロック中に停止し、

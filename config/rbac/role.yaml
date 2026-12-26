@@ -27,6 +27,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumes
+  verbs:
+  - list
+- apiGroups:
+  - ""
+  resources:
   - pods
   verbs:
   - delete
@@ -171,5 +177,6 @@ rules:
   - subresources.kubevirt.io
   resources:
   - virtualmachines/start
+  - virtualmachines/stop
   verbs:
   - update

@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
@@ -70,6 +73,15 @@ func (r *ProblemChallengeReconciler) deleteChallenge(ctx context.Context, c *lab
 	pending, err = r.deleteTeamPVCs(ctx, c)
 	if pending || err != nil {
 		return r.cleanupResult(ctx, c, pending, err)
+	}
+	volumes, err := r.unreleasedTeamVolumes(ctx, c)
+	if err != nil {
+		return r.cleanupResult(ctx, c, false, err)
+	}
+	if len(volumes) > 0 {
+		// CSIドライバーの削除が進まないとここで止まるので、待っているPVを運営者に見せる。
+		challengeCondition(c, "Deleting", true, "WaitingForVolumeRelease", volumeReleaseMessage(volumes))
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, r.saveChallenge(ctx, c)
 	}
 	if err := r.captureDeletingSnapshot(ctx, c); err != nil {
 		return r.cleanupResult(ctx, c, false, err)
@@ -324,12 +336,25 @@ func (r *ProblemChallengeReconciler) deleteTeamVM(ctx context.Context, c *labv1a
 	if err := r.saveChallenge(ctx, c); err != nil {
 		return false, err
 	}
+	vmi := &virtv1.VirtualMachineInstance{}
+	vmiErr := r.reader().Get(ctx, key, vmi)
+	if client.IgnoreNotFound(vmiErr) != nil {
+		return false, vmiErr
+	}
 	if vmExists && vm.DeletionTimestamp.IsZero() {
+		// チームVMのディスクは削除後に残さないので、ゲストの正常終了を待たずに止める。
+		// 停止APIは名前だけで対象を選ぶため、VMIがこのVMのものと確認できた場合だけ呼ぶ。
+		// 止められなかった場合も、VMの削除による通常の停止に任せて先へ進む。
+		if r.StopVM != nil && vmiErr == nil && hasOwner(vmi, "VirtualMachine", vm.UID) {
+			if err := r.StopVM(ctx, vm); err != nil {
+				log.FromContext(ctx).Info("Could not force stop team VirtualMachine", "name", vm.Name, "error", err.Error())
+			}
+		}
 		if err := r.Delete(ctx, vm, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &vm.UID}); client.IgnoreNotFound(err) != nil {
 			return false, err
 		}
 	}
-	vmi := &virtv1.VirtualMachineInstance{}
+	vmi = &virtv1.VirtualMachineInstance{}
 	if err := r.reader().Get(ctx, key, vmi); err != nil {
 		return vmExists, client.IgnoreNotFound(err)
 	}
@@ -403,6 +428,50 @@ func (r *ProblemChallengeReconciler) deleteTeamPVCs(ctx context.Context, c *labv
 		}
 	}
 	return pending, nil
+}
+
+// PVCが消えても、CSIドライバーは復元したボリュームをまだ削除している途中のことがある。
+// ONTAPのFlexCloneなど、Snapshotを親に持つボリュームが残っている間はSnapshotを削除できず、
+// csi-snapshotterの再試行間隔が延びて数分待たされるため、チームのPVが消えるまでSnapshotの削除を始めない。
+// Retainのボリュームは自動では消えないので待たない。
+func (r *ProblemChallengeReconciler) unreleasedTeamVolumes(ctx context.Context, c *labv1alpha1.ProblemChallenge) ([]string, error) {
+	claims := map[types.UID]bool{}
+	for _, team := range c.Status.Teams {
+		for _, ref := range []*labv1alpha1.TeamResourceReference{team.PVCRef, team.BundlePVCRef} {
+			if ref != nil {
+				claims[ref.UID] = true
+			}
+		}
+	}
+	if len(claims) == 0 {
+		return nil, nil
+	}
+	volumes := &corev1.PersistentVolumeList{}
+	if err := r.reader().List(ctx, volumes); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, volume := range volumes.Items {
+		claim := volume.Spec.ClaimRef
+		if claim == nil || claim.Namespace != c.Namespace || !claims[claim.UID] {
+			continue
+		}
+		if volume.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete {
+			names = append(names, volume.Name)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// チーム数が多いとPV名だけで長くなるので、先頭の数件と残りの件数を示す。
+func volumeReleaseMessage(names []string) string {
+	const shown = 3
+	list := strings.Join(names[:min(len(names), shown)], ", ")
+	if len(names) > shown {
+		list += fmt.Sprintf(" and %d more", len(names)-shown)
+	}
+	return "Waiting for team PersistentVolumes to be deleted before removing the snapshot: " + list
 }
 
 // 親から子へ順に削除を確認する。CSI snapshot contentのfinalizerが消えるまで、ロックを解除しない。

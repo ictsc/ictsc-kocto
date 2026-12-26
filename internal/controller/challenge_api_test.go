@@ -232,6 +232,27 @@ var _ = Describe("Challenge API lock acquisition", func() {
 		Expect(called).To(Equal(1))
 	})
 
+	It("force stops a team VM through the KubeVirt subresource API without a grace period", func() {
+		called := 0
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			defer GinkgoRecover()
+			called++
+			Expect(request.Method).To(Equal("PUT"))
+			Expect(request.URL.Path).To(Equal("/apis/subresources.kubevirt.io/v1/namespaces/default/virtualmachines/team/stop"))
+			Expect(request.Header.Get("Authorization")).To(Equal("Bearer test-controller-token"))
+			Expect(request.Header.Get("Content-Type")).To(Equal("application/json"))
+			body, err := io.ReadAll(request.Body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(body)).To(Equal(`{"gracePeriod":0}`))
+			writer.WriteHeader(http.StatusAccepted)
+		}))
+		DeferCleanup(server.Close)
+		stopper, err := newChallengeVMStopper(&rest.Config{Host: server.URL, BearerToken: "test-controller-token"}, runtime.NewScheme())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stopper(context.Background(), &virtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: "team", Namespace: "default"}})).To(Succeed())
+		Expect(called).To(Equal(1))
+	})
+
 	It("has one winner under concurrent API updates, preserves the lock on restart, and releases it only after cleanup", func() {
 		p := &labv1alpha1.Problem{ObjectMeta: metav1.ObjectMeta{GenerateName: "challenge-source-", Namespace: "default"}, Spec: labv1alpha1.ProblemSpec{Source: labv1alpha1.ProblemSourceSpec{Repository: "https://example.invalid/problems", CommitHash: "test", TopologyFile: "topology.yaml"}, Machine: labv1alpha1.ProblemMachineSpec{CPU: 1, Memory: ptr.To(resource.MustParse("128Mi")), Disk: resource.MustParse("1Gi"), Image: labv1alpha1.ProblemMachineImageSpec{ContainerDisk: "example.invalid/disk:test"}}, Access: []labv1alpha1.AccessEndpoint{{Name: "console", Node: "router", Interface: "eth0"}}}}
 		Expect(k8sClient.Create(ctx, p)).To(Succeed())
