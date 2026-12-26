@@ -39,12 +39,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 )
 
 // ProblemReconcilerは、同じ永続ディスクで作問VMの稼働と復旧を管理する。
 // VMの再作成を許可するのは未ロック時だけで、ノード障害を理由にロックを解除しない。
 // 別ノードへの復旧には、Kubernetes/KubeVirt/controllerとストレージの可用性が別途必要。
 type ProblemReconciler struct {
+	Access accessnet.Config
 	client.Client
 	// APIReaderはキャッシュを通さずに読むためのClient、SchemeはAPI型とownerReferenceの対応に使う。
 	APIReader client.Reader
@@ -56,6 +58,7 @@ type ProblemReconciler struct {
 }
 
 // 以下のマーカーから、controllerが各リソースを操作するためのRBACを生成する。
+// +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;create;update
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems/finalizers,verbs=update
@@ -108,9 +111,29 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if problem.Status.ActiveChallenge != nil {
 		return r.haltLockedProblem(ctx, problem, vm, vmErr)
 	}
+	active := r.Access.Enabled() && problem.Spec.ProblemNumber != nil
+	generation := problem.Generation
+	if active {
+		if _, err := r.Access.Attach(int(*problem.Spec.ProblemNumber), r.Access.AuthorTeam, len(problem.Spec.Access)-1); err != nil {
+			return r.problemState(ctx, problem, "InvalidAccessNetwork", err.Error(), false, false, nil, nil)
+		}
+		user, err := problemNumberUser(ctx, r.reader(), problem)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if user != "" {
+			// NADは監視していないため、番号が空いたことを定期的に確かめる。
+			result, err := r.problemState(ctx, problem, "ProblemNumberConflict", fmt.Sprintf("problemNumber %d is already used by %s", *problem.Spec.ProblemNumber, user), false, false, nil, nil)
+			result.RequeueAfter = time.Minute
+			return result, err
+		}
+	}
 	// Bundle builds are asynchronous; no VM is created before the writer finishes.
 	if ready, result, err := r.ensureProblemBundle(ctx, problem, vmErr == nil); err != nil || !ready {
 		return result, err
+	}
+	if active && problem.Status.BundleRef == nil {
+		return r.problemState(ctx, problem, "AccessBundleRequired", "Access networks require a bundle", false, false, nil, nil)
 	}
 	// DataVolumeは初回取り込みをCDIへ依頼するリソースで、実際の作問データは対応するPVCに入る。
 	dv := &cdiv1.DataVolume{}
@@ -200,7 +223,20 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// 更新後の状態で再判断するため、起動せずにもう一度Reconcileへ回す。
 		return ctrl.Result{Requeue: true}, nil
 	}
+	if r.Access.Enabled() && generation != problem.Generation {
+		return ctrl.Result{Requeue: true}, nil
+	}
 	desired := problemVirtualMachine(problem)
+	if active {
+		owner := metav1.NewControllerRef(problem, labv1alpha1.GroupVersion.WithKind("Problem"))
+		if err := ensureNADs(ctx, r.reader(), r.Client, r.Access, nadTarget{problem, *owner, problemLabels(problem), vmName, r.Access.AuthorTeam}); err != nil {
+			if failure, ok := err.(*challengeResourceError); ok {
+				return r.problemState(ctx, problem, failure.reason, failure.message, false, false, nil, diskRef)
+			}
+			return ctrl.Result{}, err
+		}
+		setAccessNICs(desired, len(problem.Spec.Access), r.Access.AuthorNameservers, true)
+	}
 	if apierrors.IsNotFound(vmErr) {
 		// VM自体を失っても、上で所有関係と取り込み完了を確認した既存PVCから再作成する。
 		// VMI単体の障害処理と再起動はKubeVirtに委ね、ここでは強制削除しない。
@@ -273,7 +309,11 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// 設定変更後やロック解除後はAlwaysへ戻し、既存PVCからの起動をKubeVirtへ依頼する。
 	// runningとrunStrategyは併用できないため、古いrunning指定は外す。
-	if resize || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyAlways || vm.Spec.Running != nil {
+	networkChanged := active && !accessMatches(vm, desired)
+	if networkChanged {
+		setAccessNICs(vm, len(problem.Spec.Access), r.Access.AuthorNameservers, true)
+	}
+	if resize || networkChanged || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyAlways || vm.Spec.Running != nil {
 		running := virtv1.RunStrategyAlways
 		vm.Spec.RunStrategy = &running
 		vm.Spec.Running = nil

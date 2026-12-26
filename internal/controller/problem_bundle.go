@@ -175,6 +175,10 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 				return false, ctrl.Result{}, err
 			}
 		}
+		// bundleにはVMのNICを使うリンクが入るため、NICを付けない設定では作らない。
+		if p.Spec.ProblemNumber != nil && !r.Access.Enabled() {
+			return state("AccessNetworkDisabled", "problemNumber requires the manager to run with --access-bridge")
+		}
 		if err := bundle.Validate(p.Spec.Source, bundle.Access(p.Spec)); err != nil {
 			return state("InvalidBundleSource", err.Error())
 		}
