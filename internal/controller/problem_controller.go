@@ -128,6 +128,15 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return result, err
 		}
 	}
+	// bundleなしのディスクは後から変換できないため、設定が足りないうちは何も作らない。
+	if problem.Spec.ProblemNumber != nil && problem.Status.BundleRef == nil {
+		if !r.Access.Enabled() {
+			return r.problemState(ctx, problem, "AccessNetworkDisabled", "problemNumber requires the manager to run with --access-bridge", false, false, nil, nil)
+		}
+		if r.BundleBuilderImage == "" {
+			return r.problemState(ctx, problem, "AccessBundleRequired", "problemNumber requires the manager to run with --bundle-builder-image", false, false, nil, nil)
+		}
+	}
 	// Bundle builds are asynchronous; no VM is created before the writer finishes.
 	if ready, result, err := r.ensureProblemBundle(ctx, problem, vmErr == nil); err != nil || !ready {
 		return result, err

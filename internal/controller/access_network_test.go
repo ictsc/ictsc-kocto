@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	virtv1 "kubevirt.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -62,16 +63,27 @@ func accessFixtureConfig(t *testing.T) accessnet.Config {
 	return cfg
 }
 
-func TestAccessBundleRequired(t *testing.T) {
+func TestNumberedProblemWaitsForFlags(t *testing.T) {
 	cfg := accessFixtureConfig(t)
-	f := newProblemFixture()
+	f := newBundleFixture()
 	numbered(f)
-	f.boot()
-	Expect(f.vm().Spec).To(Equal(problemVirtualMachine(f.problem).Spec))
+	builder := f.reconciler.BundleBuilderImage
+	f.reconciler.BundleBuilderImage = ""
+	expectWaiting := func(reason string) {
+		f.reconcile()
+		f.reconcile()
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal(reason))
+		disks := &cdiv1.DataVolumeList{}
+		Expect(f.client.List(ctx, disks)).To(Succeed())
+		Expect(disks.Items).To(BeEmpty())
+	}
+	expectWaiting("AccessNetworkDisabled")
 	f.reconciler.Access = cfg
-	f.reconcile()
-	Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("AccessBundleRequired"))
-
+	expectWaiting("AccessBundleRequired")
+	f.reconciler.BundleBuilderImage = builder
+	startBundle(f)
+	finishBundle(f)
+	Expect(f.vm().Spec.Template.Spec.Networks).To(HaveLen(2))
 }
 
 func TestAuthorAccess(t *testing.T) {
@@ -176,18 +188,6 @@ func TestTeamAccess(t *testing.T) {
 	Expect(g.client.Update(ctx, vm)).To(Succeed())
 	g.reconcileChallenge()
 	Expect(apiMeta.FindStatusCondition(g.challenge.Status.Teams[0].Conditions, "Failed").Reason).To(Equal("ResourceConflict"))
-}
-
-func TestAccessNetworkDisabled(t *testing.T) {
-	cfg := accessFixtureConfig(t)
-	f := newBundleFixture()
-	numbered(f)
-	f.reconcile()
-	Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("AccessNetworkDisabled"))
-	Expect(f.problem.Status.BundleRef).To(BeNil())
-	f.reconciler.Access = cfg
-	f.reconcile()
-	Expect(f.problem.Status.BundleRef).NotTo(BeNil())
 }
 
 func TestProblemNumberOrder(t *testing.T) {
