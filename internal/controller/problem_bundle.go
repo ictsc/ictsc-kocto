@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
@@ -56,6 +58,12 @@ func problemBundlePVC(p *labv1alpha1.Problem) *corev1.PersistentVolumeClaim {
 
 func problemBundleJob(p *labv1alpha1.Problem) *batchv1.Job {
 	source, ref := p.Spec.Source, p.Status.BundleRef
+	args := []string{"--repository=" + source.Repository, "--commit=" + source.CommitHash, "--directory=" + source.Directory, "--topology=" + source.TopologyFile}
+	if p.Spec.ProblemNumber != nil {
+		data, _ := json.Marshal(bundle.Access(p.Spec))
+		// kubeletによる変数展開を防ぐ。
+		args = append(args, "--access="+strings.ReplaceAll(string(data), "$", `\u0024`))
+	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: problemBundleName(p), Namespace: p.Namespace, Labels: problemLabels(p), Annotations: map[string]string{bundleSourceAnnotation: ref.SourceHash}},
 		Spec: batchv1.JobSpec{
@@ -65,7 +73,7 @@ func problemBundleJob(p *labv1alpha1.Problem) *batchv1.Job {
 				RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
 				SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(107)), RunAsGroup: ptr.To(int64(107)), FSGroup: ptr.To(int64(107)), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 				Containers: []corev1.Container{{Name: "builder", Image: ref.BuilderImage, ImagePullPolicy: corev1.PullIfNotPresent,
-					Command: []string{"/usr/local/bin/bundle-builder"}, Args: []string{"--repository=" + source.Repository, "--commit=" + source.CommitHash, "--directory=" + source.Directory, "--topology=" + source.TopologyFile},
+					Command: []string{"/usr/local/bin/bundle-builder"}, Args: args,
 					SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
 					Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("512Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("2Gi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("2Gi"), corev1.ResourceEphemeralStorage: resource.MustParse("20Gi")}},
 					VolumeMounts:    []corev1.VolumeMount{{Name: "bundle", MountPath: "/disk"}, {Name: "work", MountPath: "/tmp"}, {Name: "work", MountPath: "/var/tmp"}},
@@ -167,7 +175,7 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 				return false, ctrl.Result{}, err
 			}
 		}
-		if err := bundle.Validate(p.Spec.Source); err != nil {
+		if err := bundle.Validate(p.Spec.Source, bundle.Access(p.Spec)); err != nil {
 			return state("InvalidBundleSource", err.Error())
 		}
 		if p.Spec.Machine.Disk.Cmp(resource.MustParse("14Gi")) < 0 {
@@ -180,11 +188,11 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 		if storage == "" {
 			return state("StorageClassRequired", "Specify storage before provisioning the bundle")
 		}
-		ref := &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec.Source), BuilderImage: r.BundleBuilderImage, ImagePullSecret: r.BundleBuilderPullSecret, StorageClassName: storage}
+		ref := &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec), BuilderImage: r.BundleBuilderImage, ImagePullSecret: r.BundleBuilderPullSecret, StorageClassName: storage}
 		return false, ctrl.Result{Requeue: true}, r.saveBundle(ctx, p, ref)
 	}
 	ref := p.Status.BundleRef.DeepCopy()
-	if ref.SourceHash != bundle.SourceHash(p.Spec.Source) {
+	if ref.SourceHash != bundle.SourceHash(p.Spec) {
 		return state("BundleSourceChanged", "Bundle source updates are unsupported; preserve the author disks")
 	}
 	name := problemBundleName(p)

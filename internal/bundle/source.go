@@ -34,7 +34,7 @@ var repositoryPathPattern = regexp.MustCompile(`^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]
 
 // Validate deliberately supports only public GitHub HTTPS repositories initially.
 // No credentials, redirects, submodules, LFS, templates or Ansible are executed.
-func Validate(source labv1alpha1.ProblemSourceSpec) error {
+func Validate(source labv1alpha1.ProblemSourceSpec, access []labv1alpha1.AccessEndpoint) error {
 	u, err := url.Parse(source.Repository)
 	if err != nil || len(source.Repository) > 2048 || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || !repositoryPathPattern.MatchString(u.Path) {
 		return fmt.Errorf("source.repository must be a public https://github.com/owner/repository URL without credentials or parameters")
@@ -48,7 +48,33 @@ func Validate(source labv1alpha1.ProblemSourceSpec) error {
 	if source.AnsiblePlaybook != nil {
 		return fmt.Errorf("source.ansiblePlaybook is not supported by the offline bundle builder")
 	}
+	return validateAccess(access)
+}
+
+type endpoint struct{ node, iface string }
+
+var interfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+
+func validateAccess(access []labv1alpha1.AccessEndpoint) error {
+	seen := map[endpoint]bool{}
+	for i, a := range access {
+		if !interfacePattern.MatchString(a.Interface) || a.Interface == "eth0" {
+			return fmt.Errorf("access[%d].interface %q must match [A-Za-z0-9_.-]{1,15} and cannot be eth0", i, a.Interface)
+		}
+		key := endpoint{a.Node, a.Interface}
+		if seen[key] {
+			return fmt.Errorf("access[%d] duplicates endpoint %s:%s", i, a.Node, a.Interface)
+		}
+		seen[key] = true
+	}
 	return nil
+}
+
+func Access(spec labv1alpha1.ProblemSpec) []labv1alpha1.AccessEndpoint {
+	if spec.ProblemNumber == nil {
+		return nil
+	}
+	return spec.Access
 }
 
 func relativePath(value string, empty bool) bool {
@@ -69,7 +95,8 @@ func relativePath(value string, empty bool) bool {
 // SourceHash fixes the initial input independently of mutable builder settings.
 // The JSON fields and their order are frozen to preserve recorded hashes when
 // ProblemSourceSpec changes. New build inputs need a versioned identity scheme.
-func SourceHash(source labv1alpha1.ProblemSourceSpec) string {
+func SourceHash(spec labv1alpha1.ProblemSpec) string {
+	source := spec.Source
 	identity := struct {
 		Repository      string  `json:"repository"`
 		CommitHash      string  `json:"commitHash"`
@@ -78,5 +105,21 @@ func SourceHash(source labv1alpha1.ProblemSourceSpec) string {
 		AnsiblePlaybook *string `json:"ansiblePlaybook,omitempty"`
 	}{source.Repository, source.CommitHash, source.Directory, source.TopologyFile, source.AnsiblePlaybook}
 	data, _ := json.Marshal(identity)
+	if spec.ProblemNumber != nil {
+		type entry struct {
+			Name      string `json:"name"`
+			Node      string `json:"node"`
+			Interface string `json:"interface"`
+		}
+		access := make([]entry, len(spec.Access))
+		for i, a := range spec.Access {
+			access[i] = entry{a.Name, a.Node, a.Interface}
+		}
+		data, _ = json.Marshal(struct {
+			Version int             `json:"version"`
+			Source  json.RawMessage `json:"source"`
+			Access  []entry         `json:"access"`
+		}{2, data, access})
+	}
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }

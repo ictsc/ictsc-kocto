@@ -17,6 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
@@ -68,6 +71,26 @@ var _ = Describe("API transition validation", func() {
 		err := k8sClient.Update(ctx, p)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue())
 		Expect(err.Error()).To(ContainSubstring("bundle"))
+	})
+
+	It("only passes access to numbered bundle Jobs", func() {
+		p := newProblem()
+		p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{}
+		legacy := problemBundleJob(p)
+		args := legacy.Spec.Template.Spec.Containers[0].Args
+		Expect(args).To(Equal([]string{"--repository=https://example.invalid/problems.git", "--commit=initial", "--directory=", "--topology=topology.yaml"}))
+		p.Spec.Access = []labv1alpha1.AccessEndpoint{{Name: "$(HOME) \"\n$$", Node: "router", Interface: "eth1"}}
+		Expect(problemBundleJob(p).Spec).To(Equal(legacy.Spec))
+		p.Spec.ProblemNumber = ptr.To(int32(1))
+		numbered := problemBundleJob(p).Spec.Template.Spec.Containers[0].Args
+		Expect(numbered).To(HaveLen(len(args) + 1))
+		Expect(numbered[:len(args)]).To(Equal(args))
+		arg := numbered[len(args)]
+		Expect(arg).To(HavePrefix("--access="))
+		Expect(arg).NotTo(ContainSubstring("$"))
+		var access []labv1alpha1.AccessEndpoint
+		Expect(json.Unmarshal([]byte(strings.TrimPrefix(arg, "--access=")), &access)).To(Succeed())
+		Expect(access).To(Equal(p.Spec.Access))
 	})
 
 	It("accepts builder Jobs and PVCs and matches the API-defaulted Job", func() {
@@ -136,6 +159,86 @@ var _ = Describe("API transition validation", func() {
 			s.Storage = &labv1alpha1.ProblemStorageSpec{StorageClassName: "test", VolumeMode: corev1.PersistentVolumeBlock}
 		}),
 	)
+
+	Describe("numbered access networks", func() {
+		numbered := func() *labv1alpha1.Problem {
+			p := newProblem()
+			p.Spec.ProblemNumber = ptr.To[int32](10)
+			p.Spec.Access = []labv1alpha1.AccessEndpoint{
+				{Name: "sv01", Node: "sv01", Interface: "eth1"},
+				{Name: "sv02", Node: "sv02", Interface: "eth1"},
+			}
+			return p
+		}
+
+		DescribeTable("validates creation",
+			func(change func(*labv1alpha1.ProblemSpec), message string) {
+				p := numbered()
+				change(&p.Spec)
+				err := k8sClient.Create(ctx, p)
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "creation error: %v", err)
+				Expect(err.Error()).To(ContainSubstring(message))
+			},
+			Entry("number 0", func(s *labv1alpha1.ProblemSpec) { s.ProblemNumber = ptr.To[int32](0) }, "spec.problemNumber"),
+			Entry("management interface", func(s *labv1alpha1.ProblemSpec) { s.Access[1].Interface = "eth0" }, "管理用のeth0"),
+		)
+
+		DescribeTable("validates updates",
+			func(change func(*labv1alpha1.ProblemSpec), message string) {
+				p := numbered()
+				Expect(k8sClient.Create(ctx, p)).To(Succeed())
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, p)).To(Succeed()) })
+				p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: "fixed", BuilderImage: "example.invalid/builder", StorageClassName: "test"}
+				Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+				change(&p.Spec)
+				err := k8sClient.Update(ctx, p)
+				if message == "" {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "update error: %v", err)
+				Expect(err.Error()).To(ContainSubstring(message))
+			},
+			Entry("renumbering", func(s *labv1alpha1.ProblemSpec) { s.ProblemNumber = ptr.To[int32](11) }, ""),
+			Entry("removing the number", func(s *labv1alpha1.ProblemSpec) { s.ProblemNumber = nil }, "problemNumberはProblemの作成後に"),
+			Entry("reordering access", func(s *labv1alpha1.ProblemSpec) { s.Access[0], s.Access[1] = s.Access[1], s.Access[0] }, "並び順も含めて"),
+			Entry("changing an interface", func(s *labv1alpha1.ProblemSpec) { s.Access[0].Interface = "eth2" }, "並び順も含めて"),
+			Entry("removing an entry", func(s *labv1alpha1.ProblemSpec) { s.Access = s.Access[:1] }, "並び順も含めて"),
+		)
+
+		It("allows correcting access before the bundle is selected", func() {
+			p := numbered()
+			p.Spec.Access[0].Interface = "bad/name"
+			Expect(k8sClient.Create(ctx, p)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, p)).To(Succeed()) })
+			p.Spec.Access[0].Interface = "eth1"
+			Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		})
+
+		It("does not add a number to an existing Problem", func() {
+			p := createProblem()
+			p.Spec.Access[0].Interface = "eth1"
+			Expect(k8sClient.Update(ctx, p)).To(Succeed())
+			p.Spec.ProblemNumber = ptr.To[int32](10)
+			err := k8sClient.Update(ctx, p)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "update error: %v", err)
+			Expect(err.Error()).To(ContainSubstring("problemNumberはProblemの作成後に"))
+		})
+
+		It("rejects team number 0", func() {
+			c := &labv1alpha1.ProblemChallenge{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "schema-challenge-", Namespace: "default"},
+				Spec: labv1alpha1.ProblemChallengeSpec{
+					ProblemRef: labv1alpha1.ProblemReference{Name: "problem"},
+					Placement:  labv1alpha1.ProblemChallengePlacementSpec{NodeSelector: map[string]string{"node": "worker"}},
+					Teams:      []labv1alpha1.ProblemChallengeTeamSpec{{ID: "team-001", TeamNumber: ptr.To[int32](0)}},
+				},
+			}
+			err := k8sClient.Create(ctx, c)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "creation error: %v", err)
+			Expect(err.Error()).To(ContainSubstring("teamNumber"))
+		})
+	})
 
 	DescribeTable("validates memory and disk quantities on creation",
 		func(field string, value any, accepted bool) {

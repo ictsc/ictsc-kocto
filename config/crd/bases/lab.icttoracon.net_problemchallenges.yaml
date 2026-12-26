@@ -76,6 +76,13 @@ spec:
                       description: IDは、チームを識別する一意なIDを指定します。
                       minLength: 1
                       type: string
+                    teamNumber:
+                      description: |-
+                        TeamNumberはチーム番号を指定する。参加者向けのVLANを決めるために使う。
+                        problemNumberを指定したProblemを出題するときに必要になる。
+                      format: int32
+                      minimum: 1
+                      type: integer
                   required:
                   - id
                   type: object

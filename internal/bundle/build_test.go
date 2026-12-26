@@ -19,6 +19,7 @@ package bundle
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -31,7 +32,7 @@ func validSource() labv1alpha1.ProblemSourceSpec {
 }
 
 func TestValidate(t *testing.T) {
-	if err := Validate(validSource()); err != nil {
+	if err := Validate(validSource(), nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -55,14 +56,14 @@ func TestValidate(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			s := validSource()
 			test.change(&s)
-			if Validate(s) == nil {
+			if Validate(s, nil) == nil {
 				t.Fatal("unsafe source accepted")
 			}
 		})
 	}
 	a, b := validSource(), validSource()
 	b.Directory = "different"
-	if SourceHash(a) == SourceHash(b) {
+	if SourceHash(labv1alpha1.ProblemSpec{Source: a}) == SourceHash(labv1alpha1.ProblemSpec{Source: b}) {
 		t.Fatal("source identity did not change")
 	}
 }
@@ -81,7 +82,7 @@ func TestSourceHashCompatibility(t *testing.T) {
 		{"all original fields", complete, "97a5fd3840c93df4e535129612c91799414917bb698e85e1b391d9db0e8b3bbe"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := SourceHash(test.source); got != test.want {
+			if got := SourceHash(labv1alpha1.ProblemSpec{Source: test.source, Access: []labv1alpha1.AccessEndpoint{{Interface: "eth0"}}}); got != test.want {
 				t.Fatalf("recorded source hash changed: got %s, want %s", got, test.want)
 			}
 		})
@@ -123,7 +124,7 @@ topology:
 	if err := os.WriteFile(filepath.Join(source, "helper.sh"), []byte("#!/bin/sh\ntrue\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := Stage(source, "nested/lab.yml", destination); err != nil {
+	if err := Stage(source, "nested/lab.yml", destination, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(destination, "topology.clab.yml"))
@@ -182,7 +183,7 @@ func TestStageRejectsUnsafeFilesAndReferences(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if Stage(source, "nested/lab.yml", destination) == nil {
+			if Stage(source, "nested/lab.yml", destination, nil) == nil {
 				t.Fatal("unsafe input accepted")
 			}
 		})
@@ -198,7 +199,7 @@ topology:
       image: alpine:3.20
       env: {MODE: yes, DISABLED: off}
 `)
-	if err := Stage(source, "nested/lab.yml", destination); err != nil {
+	if err := Stage(source, "nested/lab.yml", destination, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(destination, "topology.clab.yml"))
@@ -236,10 +237,98 @@ func TestStageSizeLimits(t *testing.T) {
 			if err := file.Close(); err != nil {
 				t.Fatal(err)
 			}
-			err = Stage(source, "nested/lab.yml", destination)
+			err = Stage(source, "nested/lab.yml", destination, nil)
 			if err == nil || !strings.Contains(err.Error(), "limit") {
 				t.Fatalf("size limit was not enforced: %v", err)
 			}
 		})
+	}
+}
+
+func TestNumberedSourceHash(t *testing.T) {
+	spec := labv1alpha1.ProblemSpec{Source: validSource(), Access: []labv1alpha1.AccessEndpoint{
+		{Name: "first", Node: "n1", Interface: "eth1"}, {Name: "second", Node: "n2", Interface: "eth1"},
+	}}
+	legacy := SourceHash(spec)
+	spec.ProblemNumber = new(int32(1))
+	hash := SourceHash(spec)
+	spec.ProblemNumber = new(int32(2))
+	if hash == legacy || hash != SourceHash(spec) {
+		t.Fatal("only the presence of number should affect the hash")
+	}
+	spec.Access[0], spec.Access[1] = spec.Access[1], spec.Access[0]
+	if hash == SourceHash(spec) {
+		t.Fatal("access order did not affect hash")
+	}
+}
+
+func TestValidateAccess(t *testing.T) {
+	for _, iface := range []string{"", "eth0", "bad/name", "1234567890123456"} {
+		if err := Validate(validSource(), []labv1alpha1.AccessEndpoint{{Node: "n1", Interface: iface}}); err == nil || !strings.Contains(err.Error(), "interface") {
+			t.Errorf("interface %q: %v", iface, err)
+		}
+	}
+	a := labv1alpha1.AccessEndpoint{Node: "n1", Interface: "eth1"}
+	b := a
+	b.Name = "other"
+	if err := Validate(validSource(), []labv1alpha1.AccessEndpoint{a, b}); err == nil || !strings.Contains(err.Error(), "duplicates") {
+		t.Errorf("duplicate: %v", err)
+	}
+}
+
+const accessTopology = "topology:\n  nodes:\n    n1: {image: alpine}\n    n2: {image: alpine}\n"
+
+func TestStageAccess(t *testing.T) {
+	spec := labv1alpha1.ProblemSpec{Access: []labv1alpha1.AccessEndpoint{{Node: "n2", Interface: "eth1"}, {Node: "n1", Interface: "eth1"}}}
+	stage := func(extra string) string {
+		t.Helper()
+		src, dst := stageFixture(t, accessTopology+extra)
+		if err := Stage(src, "nested/lab.yml", dst, Access(spec)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dst, "topology.clab.yml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if got := stage(""); got != "topology:\n    nodes:\n        n1:\n            image: alpine\n        n2:\n            image: alpine\n" {
+		t.Fatalf("legacy topology changed: %s", got)
+	}
+	spec.ProblemNumber = new(int32(1))
+	for _, extra := range []string{"", "  links:\n", "  links: [{endpoints: ['n1:eth2', 'n2:eth2']}]"} {
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(stage(extra)), &doc); err != nil {
+			t.Fatal(err)
+		}
+		links := doc["topology"].(map[string]any)["links"]
+		want := []any{}
+		if strings.Contains(extra, "endpoints") {
+			want = append(want, map[string]any{"endpoints": []any{"n1:eth2", "n2:eth2"}})
+		}
+		for i, host := range []string{"eno101", "eno102"} {
+			want = append(want, map[string]any{"type": "macvlan", "mode": "passthru", "host-interface": host, "endpoint": map[string]any{"node": spec.Access[i].Node, "interface": "eth1"}})
+		}
+		if !reflect.DeepEqual(links, want) {
+			t.Errorf("links: %#v, want %#v", links, want)
+		}
+	}
+}
+
+func TestStageAccessConflicts(t *testing.T) {
+	for _, tc := range []struct{ links, node, want string }{
+		{"{}", "n1", "list"},
+		{"[]", "absent", "topology.nodes"},
+		{"[{endpoints: ['n2:eth2', 'n1:eth1']}]", "n1", "n1:eth1"},
+		{"[{endpoints: ['n2:eth2', 'macvlan:eno101']}]", "n1", "eno101"},
+		{"[{endpoint: {node: n1, interface: eth1}}]", "n1", "n1:eth1"},
+		{"[{endpoints: [{node: n2, interface: eth1}, {node: n1, interface: eth1}]}]", "n1", "n1:eth1"},
+		{"[{host-interface: eno101}]", "n1", "eno101"},
+	} {
+		src, dst := stageFixture(t, accessTopology+"  links: "+tc.links)
+		err := Stage(src, "nested/lab.yml", dst, []labv1alpha1.AccessEndpoint{{Node: tc.node, Interface: "eth1"}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %s", tc.links, err, tc.want)
+		}
 	}
 }

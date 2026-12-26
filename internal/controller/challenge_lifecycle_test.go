@@ -239,7 +239,7 @@ func (f *challengeFixture) bootTeams() {
 }
 
 func (f *challengeFixture) enableBundle() *corev1.PersistentVolumeClaim {
-	f.problem.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(f.problem.Spec.Source), BuilderImage: "builder", StorageClassName: "test", Ready: true}
+	f.problem.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(f.problem.Spec), BuilderImage: "builder", StorageClassName: "test", Ready: true}
 	pvc := problemBundlePVC(f.problem)
 	Expect(controllerutil.SetControllerReference(f.problem, pvc, f.client.Scheme())).To(Succeed())
 	pvc.Status.Phase = corev1.ClaimBound

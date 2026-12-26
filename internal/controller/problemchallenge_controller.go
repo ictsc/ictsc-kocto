@@ -359,7 +359,7 @@ func (r *ProblemChallengeReconciler) sourceReady(ctx context.Context, p *labv1al
 	}
 	if p.Status.BundleRef != nil {
 		ref := p.Status.BundleRef
-		if !ref.Ready || ref.PVCUID == "" || ref.SourceHash != bundle.SourceHash(p.Spec.Source) {
+		if !ref.Ready || ref.PVCUID == "" || ref.SourceHash != bundle.SourceHash(p.Spec) {
 			return false, nil
 		}
 		bundlePVC := &corev1.PersistentVolumeClaim{}

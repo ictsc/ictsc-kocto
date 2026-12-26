@@ -70,6 +70,12 @@ type ProblemChallengeTeamSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	ID string `json:"id"`
+
+	// TeamNumberはチーム番号を指定する。参加者向けのVLANを決めるために使う。
+	// problemNumberを指定したProblemを出題するときに必要になる。
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TeamNumber *int32 `json:"teamNumber,omitempty"`
 }
 
 // ProblemChallengeStatusは、ProblemChallengeの現在の状態を表します。
