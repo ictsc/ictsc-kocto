@@ -162,6 +162,7 @@ func TestInvalidTeamNumbers(t *testing.T) {
 
 		g.reconcileChallenge()
 		Expect(apiMeta.FindStatusCondition(g.challenge.Status.Conditions, "Ready").Reason).To(Equal("InvalidTeamNumbers"))
+		Expect(apiMeta.FindStatusCondition(g.challenge.Status.Conditions, "Accepted").Reason).To(Equal("InvalidTeamNumbers"))
 		Expect(g.client.Get(ctx, client.ObjectKeyFromObject(g.problem), g.problem)).To(Succeed())
 		Expect(g.problem.Status.ActiveChallenge).To(BeNil())
 	}

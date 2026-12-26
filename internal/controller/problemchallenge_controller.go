@@ -250,6 +250,7 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 				return nil, false, result, e
 			}
 			if err := validateTeams(r.Access, p, c); err != nil {
+				challengeCondition(c, "Accepted", false, "InvalidTeamNumbers", err.Error())
 				result, e := r.waitChallenge(ctx, c, "InvalidTeamNumbers", err.Error(), false)
 				return nil, false, result, e
 			}
