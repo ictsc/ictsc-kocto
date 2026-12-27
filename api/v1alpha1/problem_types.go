@@ -116,6 +116,14 @@ type ProblemMachineSpec struct {
 	// +required
 	CPU int32 `json:"cpu"`
 
+	// NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。
+	// 省略時やfalseではIntelの仮想化支援機能（vmx）を無効にし、trueでは必須にする。
+	// trueのVMは、vmxに対応したノードだけに配置される。AMDのsvmは制御しない。
+	// 作問VMは停止してから切り替わる。チームVMは初回起動時の値を使い、起動後は変わらない。
+	// VMベースのcontainerlabノードなど、KVMが必要な問題だけで有効にする。
+	// +optional
+	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`
+
 	// Memoryは固定のメモリ量を指定する。balloonを明示的に有効にする場合は省略する。
 	// 省略したmemoryBalloonは従来どおりゲスト量と要求量を揃え、デバイスの既定値も維持する。
 	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))",message="machine.memoryは有効なQuantityで0より大きい値にしてください"

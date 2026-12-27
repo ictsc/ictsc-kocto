@@ -401,6 +401,7 @@ var _ = Describe("API transition validation", func() {
 			Expect(err.Error()).To(ContainSubstring("ProblemのspecはChallengeによるロック中は変更できません"))
 		},
 		Entry("CPU", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.CPU = 2 }),
+		Entry("nested virtualization", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.NestedVirtualization = true }),
 		Entry("memory", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.Memory = ptr.To(resource.MustParse("256Mi")) }),
 		Entry("source", func(spec *labv1alpha1.ProblemSpec) { spec.Source.CommitHash = "updated" }),
 		Entry("access", func(spec *labv1alpha1.ProblemSpec) { spec.Access[0].Node = "another-router" }),
@@ -421,6 +422,7 @@ var _ = Describe("API transition validation", func() {
 			Expect(k8sClient.Update(ctx, problem)).To(Succeed())
 		},
 		Entry("CPU", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.CPU = 2 }),
+		Entry("nested virtualization", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.NestedVirtualization = true }),
 		Entry("memory", func(spec *labv1alpha1.ProblemSpec) { spec.Machine.Memory = ptr.To(resource.MustParse("256Mi")) }),
 		Entry("source", func(spec *labv1alpha1.ProblemSpec) { spec.Source.CommitHash = "updated" }),
 		Entry("access", func(spec *labv1alpha1.ProblemSpec) { spec.Access[0].Node = "another-router" }),

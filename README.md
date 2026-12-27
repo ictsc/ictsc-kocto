@@ -354,6 +354,10 @@ flowchart LR
 - 各ノードに公開レジストリのimageを明示します。digest参照（`image@sha256:...`）は、現在のDocker archive形式との組み合わせでは未対応なので拒否します。タグは可変のため、GitのSHAだけではイメージ内容の完全な再現性は保証しません。
 - ゲストのruntimeはDockerです。`image-pull-policy`は省略、`IfNotPresent`、`Never`を使用します。`Always`とDocker以外のruntimeは、`defaults`・`kinds`・`groups`を含むいずれの定義でも拒否します。ノードで上書きされる定義も検査します。
 - `directory`以下の関連ファイルを保持し、`topologyFile`をゲストの`/opt/kocto/lab/topology.clab.yml`へ配置します。`startup-config`・`license`・`binds`・`env-files`のローカル相対パスは、元のトポロジーの位置を基準に補正します。`directory`内に収まる`../`参照は利用できます。
+- 作問VMとチームVMでは、既定で`vmx`を無効にし、VMの中でKVMを使えないようにします。vrnetlabなど、VMベースのノードを使う問題だけ`machine.nestedVirtualization: true`を指定してください。`vmx`に対応したノードだけに配置されます。VMベースのノードが使うCPUとメモリも`machine.cpu`と`machine.memory`に含めてください。
+  - 切り替えると作問VMは再起動します。チームVMは初回起動時の`Problem`の値を使い、起動後は変わりません。
+  - この設定がないcontrollerから更新すると、既存の作問VMは一度再起動します。起動済みのチームVMと、`ResourceConflict`や`problemNumber`の問題でcontrollerが更新できない作問VMには反映されません。
+  - 物理ノードはIntelだけを想定しています。AMDの`svm`は無効にしません。
 - ファイル参照の絶対パス・URL・環境変数・テンプレートは未対応です。`env-files`などの入力ファイルは存在する通常ファイルが必要です。`__clabNodeName__`等を使った動的なファイル参照や、配置後に生成されるファイルへのbindも対象外です。
 - labは1Gi/10000ファイル、トポロジーは1Mi、生成ディスクは6Giまでです。rootは14Gi以上を指定し、Dockerへの展開と作問に必要な空き容量も確保してください。
 - builder imageのpull Secretは、そのimageを取得するためのものです。問題用OCIイメージの認証情報をJobへ渡す機能はありません。
