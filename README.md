@@ -486,6 +486,7 @@ network:
 - 作問VMにだけ、インターネットに出るNICが付きます。
 - `--access-bridge`がないと、`problemNumber`を指定したProblemの準備は進みません。起動済みの作問VMは動いたままです。
 - 出題を始めたときの設定はProblemChallengeの`status.accessNetwork`に残り、出題中は変わりません。flagの変更は次の出題から反映されます。
+- 出題中は`--access-vlan-base`と`--access-vlan-team-stride`を変えないでください。変更の前に始めた出題と後に始めた出題で、VLANが重なることがあります。
 
 | flag | 既定値 | 内容 |
 |---|---|---|
