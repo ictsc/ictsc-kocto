@@ -50,7 +50,7 @@ func checkNAD(cl client.Client, name string, vlan int) {
 	n := readNAD(cl, name)
 	config, _, err := unstructured.NestedString(n.Object, "spec", "config")
 	Expect(err).NotTo(HaveOccurred())
-	Expect(config).To(MatchJSON(fmt.Sprintf(`{"cniVersion":"0.4.0","name":"%s","plugins":[{"type":"bridge","bridge":"br0","vlan":%d,"ipam":{"type":"static","addresses":[{"address":"192.168.10.1/24","gateway":"192.168.10.254"}],"routes":[{"dst":"0.0.0.0/0"}]}},{"type":"tuning","sysctl":{"net.ipv4.ip_forward":"0"}}]}`, name, vlan)))
+	Expect(config).To(MatchJSON(fmt.Sprintf(`{"cniVersion":"0.4.0","name":"%s","plugins":[{"type":"bridge","bridge":"br0","vlan":%d,"preserveDefaultVlan":false,"ipam":{"type":"static","addresses":[{"address":"192.168.10.1/24","gateway":"192.168.10.254"}],"routes":[{"dst":"0.0.0.0/0"}]}},{"type":"tuning","sysctl":{"net.ipv4.ip_forward":"0"}}]}`, name, vlan)))
 }
 
 func accessFixtureConfig(t *testing.T) accessnet.Config {

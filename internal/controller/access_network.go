@@ -46,7 +46,8 @@ func nadName(vm string, i int) string { return fmt.Sprintf("%s-net-%d", vm, i) }
 func nadConfig(name, bridge string, a accessnet.Attachment) string {
 	data, _ := json.Marshal(map[string]any{
 		"cniVersion": "0.4.0", "name": name, "plugins": []any{
-			map[string]any{"type": "bridge", "bridge": bridge, "vlan": a.VLAN, "ipam": map[string]any{
+			// 既定値はCNI pluginsのバージョンで違い、trueだとVLAN 1が他チームに届く。
+			map[string]any{"type": "bridge", "bridge": bridge, "vlan": a.VLAN, "preserveDefaultVlan": false, "ipam": map[string]any{
 				"type": "static", "addresses": []any{map[string]string{"address": a.Address.String(), "gateway": a.Gateway.String()}},
 				"routes": []any{map[string]string{"dst": "0.0.0.0/0"}}}},
 			map[string]any{"type": "tuning", "sysctl": map[string]string{"net.ipv4.ip_forward": "0"}},
