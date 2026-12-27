@@ -29,10 +29,18 @@ import (
 
 // ProblemSpecはProblemに指定する内容を表します。
 // +kubebuilder:validation:XValidation:rule="has(self.storage) == has(oldSelf.storage)",message="storageはProblemの作成後に追加や削除ができません"
+// +kubebuilder:validation:XValidation:rule="has(self.problemNumber) == has(oldSelf.problemNumber)",message="problemNumberはProblemの作成後に追加や削除ができません"
+// +kubebuilder:validation:XValidation:rule="!has(self.problemNumber) || self.access.all(a, a.interface != 'eth0')",message="problemNumberを指定したProblemのaccessには、管理用のeth0を指定できません"
 type ProblemSpec struct {
 	// 作問者が指定するフィールドをここに追加します。
 	// 型を変更したらmake manifestsとmake generateを実行してください。
 	// Kubebuilderのマーカーを使うと入力値を検証できます。
+
+	// ProblemNumberは問題番号を指定する。参加者向けのVLANとIPアドレスを決めるために使う。
+	// 省略すると、accessのノードに参加者向けのNICを付けない。
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ProblemNumber *int32 `json:"problemNumber,omitempty"`
 
 	// Sourceは、問題を定義するGitリポジトリやディレクトリの情報を指定します。
 	// +required
@@ -48,6 +56,7 @@ type ProblemSpec struct {
 	// +optional
 	Storage *ProblemStorageSpec `json:"storage,omitempty"`
 
+	// Accessは、参加者が接続するノードを指定する。problemNumberを指定した場合は、並び順がIPアドレスの末尾になる。
 	// +kubebuilder:validation:MinItems=1
 	// +listType=map
 	// +listMapKey=name
@@ -277,6 +286,8 @@ type ActiveChallengeStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.activeChallenge) || self.spec == oldSelf.spec",message="ProblemのspecはChallengeによるロック中は変更できません"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || self.spec.source == oldSelf.spec.source",message="bundle生成開始後のsourceは変更できません"
+// accessはlistType=mapで、==では並び順の違いを見落とすため、順番を保つリストに変えて比べる。
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || !has(self.spec.problemNumber) || self.spec.access.map(a, [a.name, a.node, a.interface]) == oldSelf.spec.access.map(a, [a.name, a.node, a.interface])",message="problemNumberを指定したProblemのaccessは、bundle生成開始後は並び順も含めて変更できません"
 
 // Problemは問題環境を表すリソースです。
 type Problem struct {

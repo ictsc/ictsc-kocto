@@ -40,6 +40,7 @@ spec:
             description: specには、作成する問題環境の内容を指定します。
             properties:
               access:
+                description: Accessは、参加者が接続するノードを指定する。problemNumberを指定した場合は、並び順がIPアドレスの末尾になる。
                 items:
                   description: AccessEndpointは、参加者が問題環境へ接続するためのエンドポイントを表します。
                   properties:
@@ -156,6 +157,13 @@ spec:
                 - message: memoryBalloonが有効な場合はmemoryを省略し、それ以外はmemoryが必須です
                   rule: 'has(self.memoryBalloon) && self.memoryBalloon.enabled ? !has(self.memory)
                     : has(self.memory)'
+              problemNumber:
+                description: |-
+                  ProblemNumberは問題番号を指定する。参加者向けのVLANとIPアドレスを決めるために使う。
+                  省略すると、accessのノードに参加者向けのNICを付けない。
+                format: int32
+                minimum: 1
+                type: integer
               source:
                 description: Sourceは、問題を定義するGitリポジトリやディレクトリの情報を指定します。
                 properties:
@@ -217,6 +225,11 @@ spec:
             x-kubernetes-validations:
             - message: storageはProblemの作成後に追加や削除ができません
               rule: has(self.storage) == has(oldSelf.storage)
+            - message: problemNumberはProblemの作成後に追加や削除ができません
+              rule: has(self.problemNumber) == has(oldSelf.problemNumber)
+            - message: problemNumberを指定したProblemのaccessには、管理用のeth0を指定できません
+              rule: '!has(self.problemNumber) || self.access.all(a, a.interface !=
+                ''eth0'')'
           status:
             description: statusには、コントローラーが確認した現在の状態が入ります。
             properties:
@@ -386,6 +399,10 @@ spec:
         - message: bundle生成開始後のsourceは変更できません
           rule: '!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || self.spec.source
             == oldSelf.spec.source'
+        - message: problemNumberを指定したProblemのaccessは、bundle生成開始後は並び順も含めて変更できません
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || !has(self.spec.problemNumber)
+            || self.spec.access.map(a, [a.name, a.node, a.interface]) == oldSelf.spec.access.map(a,
+            [a.name, a.node, a.interface])'
     served: true
     storage: true
     subresources:

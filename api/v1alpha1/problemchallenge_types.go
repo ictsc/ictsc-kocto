@@ -70,6 +70,12 @@ type ProblemChallengeTeamSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	ID string `json:"id"`
+
+	// TeamNumberはチーム番号を指定する。参加者向けのVLANを決めるために使う。
+	// problemNumberを指定したProblemを出題するときに必要になる。
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TeamNumber *int32 `json:"teamNumber,omitempty"`
 }
 
 // ProblemChallengeStatusは、ProblemChallengeの現在の状態を表します。
@@ -98,6 +104,11 @@ type ProblemChallengeStatus struct {
 	// +optional
 	SourceProblem *SourceProblemReference `json:"sourceProblem,omitempty"`
 
+	// AccessNetworkは、出題を始めたときの参加者向けネットワークの設定を示す。
+	// managerの設定が変わっても、出題中はこの値を使い続ける。
+	// +optional
+	AccessNetwork *AccessNetworkStatus `json:"accessNetwork,omitempty"`
+
 	// SnapshotRefは、出題元のProblemのスナップショットを示します。
 	// +optional
 	SnapshotRef *ChallengeSnapshotReference `json:"snapshotRef,omitempty"`
@@ -107,6 +118,21 @@ type ProblemChallengeStatus struct {
 	// +listMapKey=id
 	// +optional
 	Teams []ProblemChallengeTeamStatus `json:"teams,omitempty"`
+}
+
+// AccessNetworkStatusは、チームのVLANとNICを決める値を表す。
+type AccessNetworkStatus struct {
+	// Bridgeは参加者向けVLANを通すノード上のブリッジ名。
+	// +required
+	Bridge string `json:"bridge"`
+	// VLANBaseとVLANTeamStrideは、VLAN IDの式の値。
+	// +required
+	VLANBase int32 `json:"vlanBase"`
+	// +required
+	VLANTeamStride int32 `json:"vlanTeamStride"`
+	// TeamNameserversはチームVMに配るDNSサーバー。空ならゲートウェイを配る。
+	// +optional
+	TeamNameservers []string `json:"teamNameservers,omitempty"`
 }
 
 // SourceProblemReferenceは、出題元のProblemへの参照を表します。

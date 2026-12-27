@@ -59,7 +59,7 @@ topology:
 			if err := os.WriteFile(filepath.Join(source, "shared/node.env"), []byte(contents), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := Stage(source, topology, destination); err != nil {
+			if err := Stage(source, topology, destination, nil); err != nil {
 				t.Fatal(err)
 			}
 			staged, err := os.ReadFile(filepath.Join(destination, "topology.clab.yml"))
@@ -95,7 +95,7 @@ func TestStageRejectsInvalidEnvFiles(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source, destination := stageFixture(t, "name: invalid-env\ntopology:\n  nodes:\n    n1:\n      kind: linux\n      image: alpine:3.20\n      env-files: "+test.value+"\n")
-			if err := Stage(source, "nested/lab.yml", destination); err == nil || !strings.Contains(err.Error(), test.message) {
+			if err := Stage(source, "nested/lab.yml", destination, nil); err == nil || !strings.Contains(err.Error(), test.message) {
 				t.Fatalf("expected %q, got %v", test.message, err)
 			}
 		})
@@ -138,7 +138,7 @@ func TestStageRejectsOfflineIncompatibleDefinitions(t *testing.T) {
 					t.Fatal(err)
 				}
 				source, destination := stageFixture(t, string(data))
-				if err := Stage(source, "nested/lab.yml", destination); err == nil || !strings.Contains(err.Error(), test.message) {
+				if err := Stage(source, "nested/lab.yml", destination, nil); err == nil || !strings.Contains(err.Error(), test.message) {
 					t.Fatalf("expected %q, got %v", test.message, err)
 				}
 			})
@@ -150,7 +150,7 @@ func TestStageAcceptsOfflinePullPolicies(t *testing.T) {
 	for _, policy := range []string{"", "Never", "IfNotPresent", " ifnotpresent "} {
 		t.Run(policy, func(t *testing.T) {
 			source, destination := stageFixture(t, fmt.Sprintf("name: offline\ntopology:\n  defaults: {image-pull-policy: %q, runtime: docker}\n  nodes:\n    n1: {kind: linux, image: alpine:3.20}\n", policy))
-			if err := Stage(source, "nested/lab.yml", destination); err != nil {
+			if err := Stage(source, "nested/lab.yml", destination, nil); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -163,7 +163,7 @@ func TestStageMixedImageFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	destination := filepath.Join(t.TempDir(), "stage")
-	if err := Stage(source, "topologies/three-nodes.yml", destination); err != nil {
+	if err := Stage(source, "topologies/three-nodes.yml", destination, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(destination, "topology.clab.yml"))

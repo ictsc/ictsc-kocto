@@ -32,6 +32,7 @@ func ExternalTestCRDs() []*apiextensionsv1.CustomResourceDefinition {
 		group, version, kind, plural string
 		scope                        apiextensionsv1.ResourceScope
 	}{
+		{"k8s.cni.cncf.io", "v1", "NetworkAttachmentDefinition", "network-attachment-definitions", apiextensionsv1.NamespaceScoped},
 		{"kubevirt.io", "v1", "VirtualMachine", "virtualmachines", apiextensionsv1.NamespaceScoped},
 		{"kubevirt.io", "v1", "VirtualMachineInstance", "virtualmachineinstances", apiextensionsv1.NamespaceScoped},
 		{"cdi.kubevirt.io", "v1beta1", "DataVolume", "datavolumes", apiextensionsv1.NamespaceScoped},

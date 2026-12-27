@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,12 +40,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 )
 
 // ProblemReconcilerは、同じ永続ディスクで作問VMの稼働と復旧を管理する。
 // VMの再作成を許可するのは未ロック時だけで、ノード障害を理由にロックを解除しない。
 // 別ノードへの復旧には、Kubernetes/KubeVirt/controllerとストレージの可用性が別途必要。
 type ProblemReconciler struct {
+	Access accessnet.Config
 	client.Client
 	// APIReaderはキャッシュを通さずに読むためのClient、SchemeはAPI型とownerReferenceの対応に使う。
 	APIReader client.Reader
@@ -56,6 +59,7 @@ type ProblemReconciler struct {
 }
 
 // 以下のマーカーから、controllerが各リソースを操作するためのRBACを生成する。
+// +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;create;update
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=lab.icttoracon.net,resources=problems/finalizers,verbs=update
@@ -108,9 +112,42 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if problem.Status.ActiveChallenge != nil {
 		return r.haltLockedProblem(ctx, problem, vm, vmErr)
 	}
+	if problem.Spec.ProblemNumber != nil && !r.Access.Enabled() {
+		return r.problemState(ctx, problem, "AccessNetworkDisabled", "problemNumber requires the manager to run with --access-bridge", false, false, nil, nil)
+	}
+	active := problem.Spec.ProblemNumber != nil
+	generation := problem.Generation
+	if active {
+		if _, err := r.Access.Attach(int(*problem.Spec.ProblemNumber), r.Access.AuthorTeam, len(problem.Spec.Access)-1); err != nil {
+			if err := r.resumeAuthorVM(ctx, vm, vmErr); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.problemState(ctx, problem, "InvalidAccessNetwork", err.Error(), false, false, nil, nil)
+		}
+		user, err := problemNumberUser(ctx, r.reader(), problem)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if user != "" {
+			if err := r.resumeAuthorVM(ctx, vm, vmErr); err != nil {
+				return ctrl.Result{}, err
+			}
+			// NADは監視していないため、番号が空いたことを定期的に確かめる。
+			result, err := r.problemState(ctx, problem, "ProblemNumberConflict", fmt.Sprintf("problemNumber %d is already used by %s", *problem.Spec.ProblemNumber, user), false, false, nil, nil)
+			result.RequeueAfter = time.Minute
+			return result, err
+		}
+	}
+	// bundleなしのディスクは後から変換できないため、設定が足りないうちは何も作らない。
+	if active && problem.Status.BundleRef == nil && r.BundleBuilderImage == "" {
+		return r.problemState(ctx, problem, "AccessBundleRequired", "problemNumber requires the manager to run with --bundle-builder-image", false, false, nil, nil)
+	}
 	// Bundle builds are asynchronous; no VM is created before the writer finishes.
 	if ready, result, err := r.ensureProblemBundle(ctx, problem, vmErr == nil); err != nil || !ready {
 		return result, err
+	}
+	if active && problem.Status.BundleRef == nil {
+		return r.problemState(ctx, problem, "AccessBundleRequired", "Access networks require a bundle", false, false, nil, nil)
 	}
 	// DataVolumeは初回取り込みをCDIへ依頼するリソースで、実際の作問データは対応するPVCに入る。
 	dv := &cdiv1.DataVolume{}
@@ -200,11 +237,30 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// 更新後の状態で再判断するため、起動せずにもう一度Reconcileへ回す。
 		return ctrl.Result{Requeue: true}, nil
 	}
+	if r.Access.Enabled() && generation != problem.Generation {
+		return ctrl.Result{Requeue: true}, nil
+	}
 	desired := problemVirtualMachine(problem)
+	var nadChanges []nadChange
+	if active {
+		owner := metav1.NewControllerRef(problem, labv1alpha1.GroupVersion.WithKind("Problem"))
+		var err error
+		nadChanges, err = planNADs(ctx, r.reader(), r.Access, nadTarget{problem, *owner, problemLabels(problem), vmName, r.Access.AuthorTeam})
+		if err != nil {
+			if failure, ok := err.(*challengeResourceError); ok {
+				return r.problemState(ctx, problem, failure.reason, failure.message, false, false, nil, diskRef)
+			}
+			return ctrl.Result{}, err
+		}
+		setAccessNICs(desired, len(problem.Spec.Access), r.Access.AuthorNameservers, true)
+	}
 	if apierrors.IsNotFound(vmErr) {
 		// VM自体を失っても、上で所有関係と取り込み完了を確認した既存PVCから再作成する。
 		// VMI単体の障害処理と再起動はKubeVirtに委ね、ここでは強制削除しない。
 		if err := controllerutil.SetControllerReference(problem, desired, r.Scheme); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := applyNADs(ctx, r.Client, nadChanges); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.Create(ctx, desired); err != nil {
@@ -236,14 +292,28 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	resize := domain.CPU == nil || domain.CPU.Cores != desired.Spec.Template.Spec.Domain.CPU.Cores ||
 		domain.Memory == nil || domain.Memory.Guest == nil || domain.Memory.Guest.Cmp(*desiredDomain.Memory.Guest) != 0 ||
 		requested.Cmp(desiredRequested) != 0 || balloonEnabled != desiredBalloonEnabled
-	if resize {
-		// 設定変更は停止後に行う。起動中のVMIへCPUやメモリを直接反映する処理ではない。
+	// 停止前にNADを書き換えると、VMが使っているVLANと問題番号が空いたように見える。
+	rewire := slices.ContainsFunc(nadChanges, func(c nadChange) bool { return c.reconfigure })
+	halting := vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == virtv1.RunStrategyHalted && vm.Spec.Running == nil
+	if rewire && !halting && vm.Status.RunStrategy == "" {
+		// KubeVirtが起動を記録する前に止めると、古いVLANでの起動が後から始まっても気づけない。
+		result, err := r.problemState(ctx, problem, "VMStarting", "Waiting for KubeVirt to start the author VM before changing access networks", false, false, ref, diskRef)
+		result.RequeueAfter = 5 * time.Second
+		return result, err
+	}
+	if resize || rewire {
+		// 設定変更は停止後に行う。起動中のVMIへ直接反映する処理ではない。
 		stopped, stopErr := r.problemStopped(ctx, problem, vm)
 		if stopErr != nil {
 			return ctrl.Result{}, stopErr
 		}
+		// VMIが一時的にないだけなら、NADを書き換える間に古いVLANで起動することがある。
+		// status.runStrategyは、KubeVirtが停止の指示を処理するとHaltedになる。一度も起動していなければ空のまま。
+		if rewire && (!halting || (vm.Status.RunStrategy != "" && vm.Status.RunStrategy != virtv1.RunStrategyHalted)) {
+			stopped = false
+		}
 		if !stopped {
-			if vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyHalted || vm.Spec.Running != nil {
+			if !halting {
 				halted := virtv1.RunStrategyHalted
 				vm.Spec.RunStrategy = &halted
 				vm.Spec.Running = nil
@@ -251,11 +321,13 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return ctrl.Result{}, err
 				}
 			}
-			result, stateErr := r.problemState(ctx, problem, "VMReconfiguring", "Stopping the author VM before changing CPU or memory", false, false, ref, diskRef)
+			result, stateErr := r.problemState(ctx, problem, "VMReconfiguring", "Stopping the author VM before changing CPU, memory or access networks", false, false, ref, diskRef)
 			// VMIやPodの変更通知に加え、停止待ちを5秒ごとに確認する。
 			result.RequeueAfter = 5 * time.Second
 			return result, stateErr
 		}
+	}
+	if resize {
 		// VMIとPodが消えたので、VMの次回起動用テンプレートを更新する。root PVCは変更しない。
 		if domain.CPU == nil {
 			domain.CPU = &virtv1.CPU{}
@@ -271,9 +343,16 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		domain.Resources.Requests[corev1.ResourceMemory] = desiredRequested
 		domain.Devices.AutoattachMemBalloon = desiredDomain.Devices.AutoattachMemBalloon
 	}
+	if err := applyNADs(ctx, r.Client, nadChanges); err != nil {
+		return ctrl.Result{}, err
+	}
 	// 設定変更後やロック解除後はAlwaysへ戻し、既存PVCからの起動をKubeVirtへ依頼する。
 	// runningとrunStrategyは併用できないため、古いrunning指定は外す。
-	if resize || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyAlways || vm.Spec.Running != nil {
+	networkChanged := active && !accessMatches(vm, desired)
+	if networkChanged {
+		setAccessNICs(vm, len(problem.Spec.Access), r.Access.AuthorNameservers, true)
+	}
+	if resize || networkChanged || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyAlways || vm.Spec.Running != nil {
 		running := virtv1.RunStrategyAlways
 		vm.Spec.RunStrategy = &running
 		vm.Spec.Running = nil
@@ -294,6 +373,16 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		reason, message = "VMRunning", "Author VM is ready"
 	}
 	return r.problemState(ctx, problem, reason, message, ready, false, ref, diskRef)
+}
+
+// resumeAuthorVMは、番号の変更を続けられないときに、停止した作問VMを元のNADのまま起動し直す。
+func (r *ProblemReconciler) resumeAuthorVM(ctx context.Context, vm *virtv1.VirtualMachine, vmErr error) error {
+	if vmErr != nil || !vm.DeletionTimestamp.IsZero() || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyHalted {
+		return nil
+	}
+	running := virtv1.RunStrategyAlways
+	vm.Spec.RunStrategy = &running
+	return r.Update(ctx, vm)
 }
 
 // haltLockedProblemは、Challengeのロックが残る間、作問VMを停止した状態へ近づける。

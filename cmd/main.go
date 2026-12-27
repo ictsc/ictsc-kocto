@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
 	// Azure/GCP/OIDCなどの認証プラグインを登録し、起動時に利用できるようにする。
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 	"github.com/ictsc/ictsc-kocto/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -63,8 +65,25 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+func bindAccessFlags(fs *flag.FlagSet, c *accessnet.Config) {
+	fs.StringVar(&c.Bridge, "access-bridge", c.Bridge, "Node bridge for access networks (empty disables access)")
+	fs.IntVar(&c.AuthorTeam, "access-author-team", c.AuthorTeam, "Author team number")
+	fs.IntVar(&c.VLANBase, "access-vlan-base", c.VLANBase, "Access VLAN base")
+	fs.IntVar(&c.VLANTeamStride, "access-vlan-team-stride", c.VLANTeamStride, "Access VLAN stride per team")
+	fs.Func("access-author-nameservers", "Comma-separated author DNS servers (default 1.1.1.1)", func(s string) error { c.AuthorNameservers = strings.Split(s, ","); return nil })
+	fs.Func("access-team-nameservers", "Comma-separated team DNS servers (empty uses gateway)", func(s string) error {
+		c.TeamNameservers = nil
+		if s != "" {
+			c.TeamNameservers = strings.Split(s, ",")
+		}
+		return nil
+	})
+}
+
 // nolint:gocyclo
 func main() {
+	access := accessnet.DefaultConfig()
+	bindAccessFlags(flag.CommandLine, &access)
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -103,6 +122,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if err := access.Validate(); err != nil {
+		setupLog.Error(err, "Invalid access network configuration")
+		os.Exit(1)
+	}
 
 	// 既定ではHTTP/2を無効にし、Stream CancellationとRapid Resetの脆弱性を避ける。
 	// 詳細は以下を参照する。
@@ -189,6 +212,7 @@ func main() {
 	// 通常のClientは読み取りにキャッシュを使う。ロックや所有関係の判断用にAPIReaderも渡す。
 	// SetupWithManagerでProblemとその子リソースの監視を登録する。
 	if err := (&controller.ProblemReconciler{
+		Access:                  access,
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
@@ -200,6 +224,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.ProblemChallengeReconciler{
+		Access:    access,
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),

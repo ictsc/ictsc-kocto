@@ -23,7 +23,7 @@ spec:
   access:
     - name: "web"
       node: "web-node"
-      interface: "eth0"
+      interface: "eth1"
 ---
 apiVersion: lab.icttoracon.net/v1alpha1
 kind: Problem
@@ -47,4 +47,4 @@ spec:
   access:
     - name: "web"
       node: "web-node"
-      interface: "eth0"
+      interface: "eth1"

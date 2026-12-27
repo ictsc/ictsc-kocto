@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"log"
 	"time"
@@ -32,10 +33,14 @@ func main() {
 	flag.StringVar(&source.CommitHash, "commit", "", "Exact commit SHA")
 	flag.StringVar(&source.Directory, "directory", "", "Directory in repository")
 	flag.StringVar(&source.TopologyFile, "topology", "", "Topology path relative to directory")
+	var access []labv1alpha1.AccessEndpoint
+	flag.Func("access", "Ordered access endpoints as JSON", func(value string) error {
+		return json.Unmarshal([]byte(value), &access)
+	})
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
-	if err := bundle.Build(ctx, source, "/disk", "/opt/bundle/build-bundle.sh"); err != nil {
+	if err := bundle.Build(ctx, source, access, "/disk", "/opt/bundle/build-bundle.sh"); err != nil {
 		log.Fatal(err)
 	}
 }

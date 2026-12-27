@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -50,8 +51,8 @@ func run(ctx context.Context, dir, command string, args ...string) error {
 
 // Build delegates the bundle format and image collection to a pinned upstream
 // script. Only the input adapter and KubeVirt storage conversion live here.
-func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, diskDir, script string) error {
-	if err := Validate(source); err != nil {
+func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, access []labv1alpha1.AccessEndpoint, diskDir, script string) error {
+	if err := Validate(source, access); err != nil {
 		return err
 	}
 	work, err := os.MkdirTemp("", "kocto-bundle-")
@@ -95,7 +96,7 @@ func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, diskDir, s
 		}
 	}
 	lab := filepath.Join(work, "lab")
-	if err := Stage(filepath.Join(repo, filepath.FromSlash(source.Directory)), source.TopologyFile, lab); err != nil {
+	if err := Stage(filepath.Join(repo, filepath.FromSlash(source.Directory)), source.TopologyFile, lab, access); err != nil {
 		return err
 	}
 	qcow := filepath.Join(work, "bundle.qcow2")
@@ -157,7 +158,7 @@ func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, diskDir, s
 // Stage keeps all files in source.directory. The canonical topology is generated
 // at lab/topology.clab.yml; known local file references are rebased to their
 // original location so nested topology files keep their bind/startup paths.
-func Stage(directory, topology, destination string) error {
+func Stage(directory, topology, destination string, access []labv1alpha1.AccessEndpoint) error {
 	root, err := filepath.Abs(directory)
 	if err != nil {
 		return err
@@ -257,6 +258,11 @@ func Stage(directory, topology, destination string) error {
 		}
 		if _, ok := node["image"].(string); !ok {
 			return fmt.Errorf("node %s must specify an explicit registry image", name)
+		}
+	}
+	if len(access) > 0 {
+		if err := appendAccessLinks(t, nodes, access); err != nil {
+			return err
 		}
 	}
 	// Only node definition fields are paths. Labels, environment variables and
@@ -424,5 +430,65 @@ func validateOfflineSettings(definition map[string]any) error {
 			return fmt.Errorf("only the docker runtime is supported by the offline bundle guest")
 		}
 	}
+	return nil
+}
+
+func appendAccessLinks(topology, nodes map[string]any, access []labv1alpha1.AccessEndpoint) error {
+	if err := validateAccess(access); err != nil {
+		return err
+	}
+	// 空のlinksはnilになるため、省略と同じに扱う。
+	raw := topology["links"]
+	links, ok := raw.([]any)
+	if raw != nil && !ok {
+		return fmt.Errorf("topology.links must be a list")
+	}
+	used := map[endpoint]bool{}
+	hosts := map[string]bool{}
+	record := func(value any) {
+		switch e := value.(type) {
+		case string:
+			node, iface, ok := strings.Cut(e, ":")
+			if !ok {
+				return
+			}
+			if node == "macvlan" || node == "host" {
+				hosts[iface] = true
+			}
+			used[endpoint{node, iface}] = true
+		case map[string]any:
+			node, _ := e["node"].(string)
+			iface, _ := e["interface"].(string)
+			used[endpoint{node, iface}] = true
+		}
+	}
+	for _, value := range links {
+		link, _ := value.(map[string]any)
+		if host, ok := link["host-interface"].(string); ok {
+			hosts[host] = true
+		}
+		record(link["endpoint"])
+		endpoints, _ := link["endpoints"].([]any)
+		for _, e := range endpoints {
+			record(e)
+		}
+	}
+	for i, a := range access {
+		if _, ok := nodes[a.Node]; !ok {
+			return fmt.Errorf("access[%d].node %q is missing from topology.nodes", i, a.Node)
+		}
+		if used[endpoint{a.Node, a.Interface}] {
+			return fmt.Errorf("access[%d] endpoint %s:%s is already used by a link", i, a.Node, a.Interface)
+		}
+		_, host := accessnet.NIC(i)
+		if hosts[host] {
+			return fmt.Errorf("host-interface %s is already used by a link", host)
+		}
+		links = append(links, map[string]any{
+			"type": "macvlan", "mode": "passthru", "host-interface": host,
+			"endpoint": map[string]any{"node": a.Node, "interface": a.Interface, "mac": accessnet.MAC(i)},
+		})
+	}
+	topology["links"] = links
 	return nil
 }

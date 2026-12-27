@@ -5,6 +5,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY api/ api/
+COPY internal/accessnet/ internal/accessnet/
 COPY internal/bundle/ internal/bundle/
 COPY cmd/bundle-builder/ cmd/bundle-builder/
 RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /bundle-builder ./cmd/bundle-builder

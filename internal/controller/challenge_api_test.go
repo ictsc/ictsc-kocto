@@ -76,7 +76,7 @@ var _ = Describe("Challenge API lock acquisition", func() {
 		cleanup = append(cleanup, root)
 		root.Status.Phase = corev1.ClaimBound
 		Expect(k8sClient.Status().Update(ctx, root)).To(Succeed())
-		p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec.Source), BuilderImage: "example.invalid/builder", StorageClassName: "test-immediate", Ready: true}
+		p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec), BuilderImage: "example.invalid/builder", StorageClassName: "test-immediate", Ready: true}
 		bundlePVC := problemBundlePVC(p)
 		Expect(controllerutil.SetControllerReference(p, bundlePVC, k8sClient.Scheme())).To(Succeed())
 		Expect(k8sClient.Create(ctx, bundlePVC)).To(Succeed())

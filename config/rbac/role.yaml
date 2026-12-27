@@ -77,6 +77,15 @@ rules:
   - create
   - patch
 - apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - network-attachment-definitions
+  verbs:
+  - create
+  - get
+  - list
+  - update
+- apiGroups:
   - kubevirt.io
   resources:
   - virtualmachineinstances

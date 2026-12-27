@@ -434,3 +434,65 @@ JobとそのPodの状態・ログを確認し、原因を解消してくださ�
 Ceph RBD・KubeVirt・Flatcar上で、Alpine 2ノードの自動展開・通信・再起動後の復旧を確認しています。
 任意のkindやネットワーク構成の動作を保証するものではありません。CIではraw/ext4・manifest・amd64と、
 [異なる2イメージと共通env-filesのfixture](test/fixtures/offline-lab-multi/topologies/three-nodes.yml)も検査します。
+
+### 参加者向けネットワーク
+
+managerに`--access-bridge`を付けると、`problemNumber`を指定したProblemのノードへ、参加者が直接つなげるようになります。
+koctoが`access`の1件ごとにNetworkAttachmentDefinitionとVMのNICを作り、bundleのトポロジーにノードへ渡すリンクを足します。
+クラスタにはMultusと、指定した名前のブリッジが必要です。
+問題VMのイメージは、`macvlan`のリンクに対応した版のkocto-clab-imageを使います。
+
+```yaml
+# Problem
+spec:
+  problemNumber: 10
+  access:
+    - {name: sv01, node: sv01, interface: eth1}
+    - {name: sv02, node: sv02, interface: eth1}
+---
+# ProblemChallenge
+spec:
+  teams:
+    - {id: team-001, teamNumber: 1}
+```
+
+| 値 | 決まり | 上の例 |
+|---|---|---|
+| VLAN ID | `1000 + teamNumber * 100 + problemNumber` | `1110`(作問VMは`3010`) |
+| IPv4アドレス | `192.168.<problemNumber>.<accessの順番>/24` | `sv01`は`192.168.10.1`、`sv02`は`192.168.10.2` |
+| ゲートウェイ | `192.168.<problemNumber>.254` | `192.168.10.254` |
+
+チームごとに変わるのはVLAN IDだけです。`problemNumber`は1~99で、ほかのProblemと重ねられません。
+
+`access`のインターフェースはノードの中でDHCPを使って設定します。IPv6は配らないので、使う場合はノードに固定で書きます。
+
+```yaml
+# /etc/netplan/10-lab.yaml
+network:
+  version: 2
+  ethernets:
+    eth1:
+      dhcp4: true
+      dhcp-identifier: mac
+      accept-ra: false
+```
+
+- `access`に書いたインターフェースはトポロジーの`links`に書きません。管理用の`eth0`は指定できません。
+- bundleを使うProblemだけが対象です。`problemNumber`の追加と削除はProblemの作成後にはできません。`access`はbundleの生成が始まると変更できません。
+- `access`のインターフェースのMACアドレスは、`access`の順番からkoctoが決めます。全チームで同じです。
+- 別のサブネットの参加者がノードにつなぐには、ゲートウェイで送信元NATが必要です。ノードのデフォルトルートは管理用の`eth0`が優先されるため、NATがないと返信が`eth0`に出ます。
+- `problemNumber`の値は出題中でなければ変更できます。変更すると、作問VMは停止し、新しい番号で起動し直します。停止が終わるまで、元の番号はほかのProblemで使えません。
+- `--access-bridge`、`--access-author-team`、`--access-vlan-base`、`--access-vlan-team-stride`のどれかの値を変えてmanagerを再起動すると、`problemNumber`を指定したProblemの作問VMも停止し、起動し直します。切り替えが終わるまで、作問VMどうしのVLANが重なり、通信が別の作問VMに届くことがあります。
+- 作問VMにだけ、インターネットに出るNICが付きます。
+- `--access-bridge`がないと、`problemNumber`を指定したProblemの準備は進みません。起動済みの作問VMは動いたままです。
+- 出題を始めたときの設定はProblemChallengeの`status.accessNetwork`に残り、出題中は変わりません。flagの変更は次の出題から反映されます。
+- 出題中は`--access-vlan-base`と`--access-vlan-team-stride`を変えないでください。変更の前に始めた出題と後に始めた出題で、VLANが重なることがあります。
+
+| flag | 既定値 | 内容 |
+|---|---|---|
+| `--access-bridge` | なし | ノードのブリッジ名。指定すると有効になる |
+| `--access-author-team` | `20` | 作問VMが使うチーム番号。参加チームには使えない |
+| `--access-vlan-base` | `1000` | VLAN IDの式で最初に足す数 |
+| `--access-vlan-team-stride` | `100` | VLAN IDの式でチーム番号に掛ける数 |
+| `--access-author-nameservers` | `1.1.1.1` | 作問VMに配るDNSサーバー |
+| `--access-team-nameservers` | 問題のゲートウェイ | チームVMに配るDNSサーバー |

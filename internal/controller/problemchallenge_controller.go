@@ -43,12 +43,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
+	"github.com/ictsc/ictsc-kocto/internal/accessnet"
 	"github.com/ictsc/ictsc-kocto/internal/bundle"
 )
 
 // ProblemChallengeReconcilerはロック、保存、チーム展開、削除を進める。
 // 競技用VMはHA対象にせず、初回起動後の障害や消失では自動復旧しない。
 type ProblemChallengeReconciler struct {
+	Access accessnet.Config
 	client.Client
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
@@ -130,7 +132,7 @@ func (r *ProblemChallengeReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	allReady := true
 	for index := range c.Status.Teams {
-		if err := r.reconcileTeam(ctx, c, &c.Status.Teams[index], snapshot); err != nil {
+		if err := r.reconcileTeam(ctx, c, &c.Status.Teams[index], snapshot, problem); err != nil {
 			return ctrl.Result{}, err
 		}
 		allReady = allReady && apiMeta.IsStatusConditionTrue(c.Status.Teams[index].Conditions, "Ready")
@@ -249,6 +251,20 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 			result, e := r.failChallenge(ctx, c, "LockLost", "The accepted Challenge no longer owns the lock")
 			return nil, false, result, e
 		}
+		var accessNetwork *labv1alpha1.AccessNetworkStatus
+		if p.Spec.ProblemNumber != nil {
+			if !r.Access.Enabled() {
+				challengeCondition(c, "Accepted", false, "AccessNetworkDisabled", "The manager runs without --access-bridge")
+				result, e := r.waitChallenge(ctx, c, "AccessNetworkDisabled", "The manager runs without --access-bridge", false)
+				return nil, false, result, e
+			}
+			if err := validateTeams(r.Access, p, c); err != nil {
+				challengeCondition(c, "Accepted", false, "InvalidTeamNumbers", err.Error())
+				result, e := r.waitChallenge(ctx, c, "InvalidTeamNumbers", err.Error(), false)
+				return nil, false, result, e
+			}
+			accessNetwork = recordAccessNetwork(r.Access)
+		}
 		ready, err := r.sourceReady(ctx, p)
 		if err != nil {
 			return nil, false, ctrl.Result{}, err
@@ -258,7 +274,7 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 			result, e := r.waitChallenge(ctx, c, "ProblemNotReady", "Waiting for the author VM and disk", false)
 			return nil, false, result, e
 		}
-		if c.Status.SourceProblem == nil || c.Status.SourceProblem.DiskPVCUID == "" {
+		if c.Status.SourceProblem == nil || c.Status.SourceProblem.DiskPVCUID == "" || !equality.Semantic.DeepEqual(c.Status.AccessNetwork, accessNetwork) {
 			if p.Status.DiskRef == nil || p.Status.DiskRef.PVCUID == "" {
 				return nil, false, ctrl.Result{Requeue: true}, nil
 			}
@@ -270,6 +286,7 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 				}
 			}
 			c.Status.SourceProblem.DiskPVCUID = p.Status.DiskRef.PVCUID
+			c.Status.AccessNetwork = accessNetwork
 			if err := r.saveChallenge(ctx, c); err != nil {
 				return nil, false, ctrl.Result{}, err
 			}
@@ -359,7 +376,7 @@ func (r *ProblemChallengeReconciler) sourceReady(ctx context.Context, p *labv1al
 	}
 	if p.Status.BundleRef != nil {
 		ref := p.Status.BundleRef
-		if !ref.Ready || ref.PVCUID == "" || ref.SourceHash != bundle.SourceHash(p.Spec.Source) {
+		if !ref.Ready || ref.PVCUID == "" || ref.SourceHash != bundle.SourceHash(p.Spec) {
 			return false, nil
 		}
 		bundlePVC := &corev1.PersistentVolumeClaim{}
