@@ -260,6 +260,8 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 		vm.Annotations[challengeSnapshotAnnotation] = string(snapshot.UID)
 		vm.Spec.Template.ObjectMeta.Labels = challengeLabels(c, team.ID)
 		vm.Spec.Template.Spec.NodeSelector = c.Spec.Placement.NodeSelector
+		// 作問VMで有効にしたKVMは引き継ぐ。vmxの指定がない古いSnapshotから復元したVMでは、初回起動の前に無効にする。
+		setNestedKVM(&vm.Spec.Template.Spec.Domain, nestedKVMEnabled(&vm.Spec.Template.Spec.Domain))
 		if err := r.Update(ctx, vm); err != nil {
 			return err
 		}

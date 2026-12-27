@@ -963,6 +963,31 @@ var _ = Describe("Challenge lifecycle", func() {
 			Expect(count).To(Equal(1))
 		}
 	})
+
+	DescribeTable("sets nested KVM before starting restored team VMs", func(saved []virtv1.CPUFeature, policy string) {
+		f := newChallengeFixture()
+		f.quiesce()
+		vm := f.vm()
+		vm.Spec.Template.Spec.Domain.CPU.Features = saved
+		Expect(f.client.Update(ctx, vm)).To(Succeed())
+		f.finishSnapshot()
+		f.finishClone("a")
+		f.finishClone("b")
+		f.reconcileChallenge()
+		f.reconcileChallenge()
+		for _, id := range []string{"a", "b"} {
+			_, name, _ := challengeTeamNames(f.challenge, id)
+			// The fixture copies the VM template into the VMI at the first start.
+			vmi := &virtv1.VirtualMachineInstance{}
+			Expect(f.client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.challenge.Namespace}, vmi)).To(Succeed())
+			Expect(vmi.Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: policy}}))
+		}
+	},
+		Entry("disables it for a snapshot without a vmx setting", nil, "disable"),
+		Entry("keeps it disabled", []virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}, "disable"),
+		Entry("keeps it enabled when the author VM opted in", []virtv1.CPUFeature{{Name: "vmx", Policy: "require"}}, "require"),
+	)
+
 	It("does not resnapshot or restart team VMs when the author VM readiness is lost after deployment", func() {
 		f := newChallengeFixture()
 		f.bootTeams()

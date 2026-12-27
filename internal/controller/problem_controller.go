@@ -289,7 +289,9 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	desiredRequested := desiredDomain.Resources.Requests[corev1.ResourceMemory]
 	balloonEnabled := domain.Devices.AutoattachMemBalloon == nil || *domain.Devices.AutoattachMemBalloon
 	desiredBalloonEnabled := desiredDomain.Devices.AutoattachMemBalloon == nil || *desiredDomain.Devices.AutoattachMemBalloon
-	resize := domain.CPU == nil || domain.CPU.Cores != desired.Spec.Template.Spec.Domain.CPU.Cores ||
+	// vmxの指定がない既存VMも設定変更の対象にする。判定では元のテンプレートを変えない。
+	nestedKVMChanged := setNestedKVM(domain.DeepCopy(), problem.Spec.Machine.NestedVirtualization)
+	resize := nestedKVMChanged || domain.CPU == nil || domain.CPU.Cores != desired.Spec.Template.Spec.Domain.CPU.Cores ||
 		domain.Memory == nil || domain.Memory.Guest == nil || domain.Memory.Guest.Cmp(*desiredDomain.Memory.Guest) != 0 ||
 		requested.Cmp(desiredRequested) != 0 || balloonEnabled != desiredBalloonEnabled
 	// 停止前にNADを書き換えると、VMが使っているVLANと問題番号が空いたように見える。
@@ -333,6 +335,7 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			domain.CPU = &virtv1.CPU{}
 		}
 		domain.CPU.Cores = desired.Spec.Template.Spec.Domain.CPU.Cores
+		setNestedKVM(domain, problem.Spec.Machine.NestedVirtualization)
 		if domain.Memory == nil {
 			domain.Memory = &virtv1.Memory{}
 		}

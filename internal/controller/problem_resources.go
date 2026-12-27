@@ -19,6 +19,7 @@ package controller
 import (
 	"crypto/sha256"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -89,6 +90,40 @@ func pvcVolumeMode(spec corev1.PersistentVolumeClaimSpec) corev1.PersistentVolum
 	return *spec.VolumeMode
 }
 
+const (
+	nestedKVMFeature = "vmx"
+	nestedKVMOn      = "require"
+	nestedKVMOff     = "disable"
+)
+
+// setNestedKVMは、問題VMの中でKVMを使えるかをvmxの指定で切り替え、変更の有無を返す。
+// CPUモデルを省略するとKubeVirtはhost-modelを使い、何も指定しないとノードのvmxがゲストに見える。
+// requireにすると、KubeVirtはvmxのラベルを持つノードだけにVMを配置する。
+// モデルなど他のCPU設定は変えない。物理ノードはIntelだけなので、AMDのsvmは扱わない。
+func setNestedKVM(domain *virtv1.DomainSpec, enabled bool) bool {
+	policy := nestedKVMOff
+	if enabled {
+		policy = nestedKVMOn
+	}
+	if domain.CPU == nil {
+		domain.CPU = &virtv1.CPU{}
+	}
+	for index := range domain.CPU.Features {
+		if domain.CPU.Features[index].Name == nestedKVMFeature {
+			changed := domain.CPU.Features[index].Policy != policy
+			domain.CPU.Features[index].Policy = policy
+			return changed
+		}
+	}
+	domain.CPU.Features = append(domain.CPU.Features, virtv1.CPUFeature{Name: nestedKVMFeature, Policy: policy})
+	return true
+}
+
+// nestedKVMEnabledは、作問VMの設定でKVMが明示的に有効にされているかを返す。
+func nestedKVMEnabled(domain *virtv1.DomainSpec) bool {
+	return domain.CPU != nil && slices.Contains(domain.CPU.Features, virtv1.CPUFeature{Name: nestedKVMFeature, Policy: nestedKVMOn})
+}
+
 // problemVirtualMachineは、ProblemのCPU/メモリと取り込み済みPVCを使うVMの定義を組み立てる。
 // VirtualMachineのTemplateから、KubeVirtが実行中のVirtualMachineInstanceを作る。
 func problemVirtualMachine(problem *labv1alpha1.Problem) *virtv1.VirtualMachine {
@@ -147,6 +182,7 @@ func problemVirtualMachine(problem *labv1alpha1.Problem) *virtv1.VirtualMachine 
 			},
 		},
 	}
+	setNestedKVM(&vm.Spec.Template.Spec.Domain, problem.Spec.Machine.NestedVirtualization)
 	if problem.Status.BundleRef != nil {
 		name := problemBundleName(problem)
 		// KubeVirt adjusts the Filesystem PVC mount directory ownership before

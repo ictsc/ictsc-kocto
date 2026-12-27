@@ -148,6 +148,12 @@ spec:
                     - message: memoryBalloon.minはmax以下にしてください
                       rule: '!has(self.min) || !has(self.max) || !isQuantity(string(self.min))
                         || !isQuantity(string(self.max)) || !quantity(string(self.min)).isGreaterThan(quantity(string(self.max)))'
+                  nestedVirtualization:
+                    description: |-
+                      NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。省略時は使えない。
+                      有効にすると/dev/kvmが見え、VMは仮想化支援機能を持つノードだけに配置される。
+                      VMベースのcontainerlabノードなど、KVMが必要な問題だけで有効にする。
+                    type: boolean
                 required:
                 - cpu
                 - disk

@@ -473,6 +473,66 @@ var _ = Describe("Author VM lifecycle", func() {
 		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Status).To(Equal(metav1.ConditionTrue))
 	})
 
+	It("disables nested KVM on a new author VM", func() {
+		f := newProblemFixture()
+		f.boot()
+		Expect(f.vm().Spec.Template.Spec.Domain.CPU.Features).To(ConsistOf(virtv1.CPUFeature{Name: "vmx", Policy: "disable"}))
+	})
+
+	It("stops the author VM before switching nested KVM on and off", func() {
+		f := newProblemFixture()
+		f.boot()
+		for _, enabled := range []bool{true, false} {
+			before, after := "disable", "require"
+			if !enabled {
+				before, after = after, before
+			}
+			vmi, pod := f.instanceAndPod()
+			Expect(f.client.Get(ctx, client.ObjectKeyFromObject(f.problem), f.problem)).To(Succeed())
+			f.problem.Spec.Machine.NestedVirtualization = enabled
+			Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+			f.reconcile()
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
+			Expect(f.vm().Spec.Template.Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: before}}))
+			Expect(f.client.Delete(ctx, vmi)).To(Succeed())
+			Expect(f.client.Delete(ctx, pod)).To(Succeed())
+			f.reconcile()
+			vm := f.vm()
+			Expect(*vm.Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+			Expect(vm.Spec.Template.Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: after}}))
+			version := vm.ResourceVersion
+			f.reconcile()
+			Expect(f.vm().ResourceVersion).To(Equal(version))
+		}
+	})
+
+	DescribeTable("stops an existing author VM before disabling nested KVM", func(features, expected []virtv1.CPUFeature) {
+		f := newProblemFixture()
+		f.boot()
+		vm := f.vm()
+		vm.Spec.Template.Spec.Domain.CPU.Model = "host-model"
+		vm.Spec.Template.Spec.Domain.CPU.Features = features
+		Expect(f.client.Update(ctx, vm)).To(Succeed())
+		vmi, pod := f.instanceAndPod()
+		f.reconcile()
+		Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
+		Expect(f.vm().Spec.Template.Spec.Domain.CPU.Features).To(Equal(features))
+		Expect(f.client.Delete(ctx, vmi)).To(Succeed())
+		Expect(f.client.Delete(ctx, pod)).To(Succeed())
+		f.reconcile()
+		vm = f.vm()
+		Expect(*vm.Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+		Expect(vm.Spec.Template.Spec.Domain.CPU.Model).To(Equal("host-model"))
+		Expect(vm.Spec.Template.Spec.Domain.CPU.Features).To(Equal(expected))
+		version := vm.ResourceVersion
+		f.reconcile()
+		Expect(f.vm().ResourceVersion).To(Equal(version))
+	},
+		Entry("when no CPU feature is set", nil, []virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}),
+		Entry("when vmx is required", []virtv1.CPUFeature{{Name: "vmx", Policy: "require"}}, []virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}),
+		Entry("when another feature is set", []virtv1.CPUFeature{{Name: "aes", Policy: "require"}}, []virtv1.CPUFeature{{Name: "aes", Policy: "require"}, {Name: "vmx", Policy: "disable"}}),
+	)
+
 	It("does not report readiness from an earlier VM generation", func() {
 		f := newProblemFixture()
 		f.boot()
