@@ -480,6 +480,7 @@ network:
 - `access`に書いたインターフェースはトポロジーの`links`に書きません。管理用の`eth0`は指定できません。
 - bundleを使うProblemだけが対象です。`problemNumber`の追加と削除はProblemの作成後にはできません。`access`はbundleの生成が始まると変更できません。
 - `access`のインターフェースのMACアドレスは、`access`の順番からkoctoが決めます。全チームで同じです。
+- 別のサブネットの参加者がノードにつなぐには、ゲートウェイで送信元NATが必要です。ノードのデフォルトルートは管理用の`eth0`が優先されるため、NATがないと返信が`eth0`に出ます。
 - `problemNumber`の値は出題中でなければ変更できます。作問VMには再起動後に反映されます。
 - 作問VMにだけ、インターネットに出るNICが付きます。
 - `--access-bridge`がないと、`problemNumber`を指定したProblemの準備は進みません。起動済みの作問VMは動いたままです。
