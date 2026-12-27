@@ -173,6 +173,13 @@ func TestAuthorAccessChangesAfterStop(t *testing.T) {
 			f.problem.Spec.ProblemNumber = new(tc.number)
 			Expect(f.client.Update(ctx, f.problem)).To(Succeed())
 			f.reconciler.Access = tc.config
+			// KubeVirtが起動を記録するまで、切り替えを始めない。
+			f.reconcile()
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+			checkNAD(f.client, nad, 3010)
+			started := f.vm()
+			started.Status.RunStrategy = virtv1.RunStrategyAlways
+			Expect(f.client.Status().Update(ctx, started)).To(Succeed())
 			// VMIがまだなくても、停止を指示するまでNADを変えない。
 			f.reconcile()
 			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
@@ -208,6 +215,41 @@ func TestAuthorAccessChangesAfterStop(t *testing.T) {
 			Expect(n.GetLabels()[problemNumberLabel]).To(Equal(tc.label))
 			Expect(n.Object["spec"]).To(HaveKeyWithValue("config", ContainSubstring(fmt.Sprintf(`"vlan":%d}`, tc.vlan))))
 			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+		})
+	}
+}
+
+func TestAuthorResumesWhenNumberIsLost(t *testing.T) {
+	cfg := accessFixtureConfig(t)
+	for name, tc := range map[string]struct {
+		number int32
+		reason string
+	}{"taken": {11, "ProblemNumberConflict"}, "invalid": {150, "InvalidAccessNetwork"}} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+			f := newBundleFixture()
+			numbered(f)
+			f.reconciler.Access = cfg
+			startBundle(f)
+			finishBundle(f)
+			vm := f.vm()
+			vm.Status.RunStrategy = virtv1.RunStrategyAlways
+			Expect(f.client.Status().Update(ctx, vm)).To(Succeed())
+			f.problem.Spec.ProblemNumber = new(int32(11))
+			Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+			f.reconcile()
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
+
+			// 停止を待つ間に、先に作られたProblemが同じ番号に変わる。
+			other := f.problem.DeepCopy()
+			other.Name, other.ResourceVersion = "other", ""
+			Expect(f.client.Create(ctx, other)).To(Succeed())
+			f.problem.Spec.ProblemNumber = new(tc.number)
+			Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+			f.reconcile()
+			Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal(tc.reason))
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+			checkNAD(f.client, nadName(vm.Name, 0), 3010)
 		})
 	}
 }

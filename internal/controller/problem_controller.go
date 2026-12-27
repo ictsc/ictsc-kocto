@@ -119,6 +119,9 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	generation := problem.Generation
 	if active {
 		if _, err := r.Access.Attach(int(*problem.Spec.ProblemNumber), r.Access.AuthorTeam, len(problem.Spec.Access)-1); err != nil {
+			if err := r.resumeAuthorVM(ctx, vm, vmErr); err != nil {
+				return ctrl.Result{}, err
+			}
 			return r.problemState(ctx, problem, "InvalidAccessNetwork", err.Error(), false, false, nil, nil)
 		}
 		user, err := problemNumberUser(ctx, r.reader(), problem)
@@ -126,6 +129,9 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		if user != "" {
+			if err := r.resumeAuthorVM(ctx, vm, vmErr); err != nil {
+				return ctrl.Result{}, err
+			}
 			// NADは監視していないため、番号が空いたことを定期的に確かめる。
 			result, err := r.problemState(ctx, problem, "ProblemNumberConflict", fmt.Sprintf("problemNumber %d is already used by %s", *problem.Spec.ProblemNumber, user), false, false, nil, nil)
 			result.RequeueAfter = time.Minute
@@ -288,13 +294,19 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		requested.Cmp(desiredRequested) != 0 || balloonEnabled != desiredBalloonEnabled
 	// 停止前にNADを書き換えると、VMが使っているVLANと問題番号が空いたように見える。
 	rewire := slices.ContainsFunc(nadChanges, func(c nadChange) bool { return c.reconfigure })
+	halting := vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == virtv1.RunStrategyHalted && vm.Spec.Running == nil
+	if rewire && !halting && vm.Status.RunStrategy == "" {
+		// KubeVirtが起動を記録する前に止めると、古いVLANでの起動が後から始まっても気づけない。
+		result, err := r.problemState(ctx, problem, "VMStarting", "Waiting for KubeVirt to start the author VM before changing access networks", false, false, ref, diskRef)
+		result.RequeueAfter = 5 * time.Second
+		return result, err
+	}
 	if resize || rewire {
 		// 設定変更は停止後に行う。起動中のVMIへ直接反映する処理ではない。
 		stopped, stopErr := r.problemStopped(ctx, problem, vm)
 		if stopErr != nil {
 			return ctrl.Result{}, stopErr
 		}
-		halting := vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == virtv1.RunStrategyHalted && vm.Spec.Running == nil
 		// VMIが一時的にないだけなら、NADを書き換える間に古いVLANで起動することがある。
 		// status.runStrategyは、KubeVirtが停止の指示を処理するとHaltedになる。一度も起動していなければ空のまま。
 		if rewire && (!halting || (vm.Status.RunStrategy != "" && vm.Status.RunStrategy != virtv1.RunStrategyHalted)) {
@@ -361,6 +373,16 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		reason, message = "VMRunning", "Author VM is ready"
 	}
 	return r.problemState(ctx, problem, reason, message, ready, false, ref, diskRef)
+}
+
+// resumeAuthorVMは、番号の変更を続けられないときに、停止した作問VMを元のNADのまま起動し直す。
+func (r *ProblemReconciler) resumeAuthorVM(ctx context.Context, vm *virtv1.VirtualMachine, vmErr error) error {
+	if vmErr != nil || !vm.DeletionTimestamp.IsZero() || vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyHalted {
+		return nil
+	}
+	running := virtv1.RunStrategyAlways
+	vm.Spec.RunStrategy = &running
+	return r.Update(ctx, vm)
 }
 
 // haltLockedProblemは、Challengeのロックが残る間、作問VMを停止した状態へ近づける。
