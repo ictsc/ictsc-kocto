@@ -84,6 +84,13 @@ spec:
                       description: IDは、チームを識別する一意なIDを指定します。
                       minLength: 1
                       type: string
+                    teamNumber:
+                      description: |-
+                        TeamNumberはチーム番号を指定する。参加者向けのVLANを決めるために使う。
+                        problemNumberを指定したProblemを出題するときに必要になる。
+                      format: int32
+                      minimum: 1
+                      type: integer
                   required:
                   - id
                   type: object
@@ -103,6 +110,31 @@ spec:
           status:
             description: statusには、コントローラーが確認した現在の状態が入ります。
             properties:
+              accessNetwork:
+                description: |-
+                  AccessNetworkは、出題を始めたときの参加者向けネットワークの設定を示す。
+                  managerの設定が変わっても、出題中はこの値を使い続ける。
+                properties:
+                  bridge:
+                    description: Bridgeは参加者向けVLANを通すノード上のブリッジ名。
+                    type: string
+                  teamNameservers:
+                    description: TeamNameserversはチームVMに配るDNSサーバー。空ならゲートウェイを配る。
+                    items:
+                      type: string
+                    type: array
+                  vlanBase:
+                    description: VLANBaseとVLANTeamStrideは、VLAN IDの式の値。
+                    format: int32
+                    type: integer
+                  vlanTeamStride:
+                    format: int32
+                    type: integer
+                required:
+                - bridge
+                - vlanBase
+                - vlanTeamStride
+                type: object
               conditions:
                 description: |-
                   Conditionsは、ProblemChallengeの状態を種類ごとに表します。
@@ -537,6 +569,7 @@ spec:
             description: specには、作成する問題環境の内容を指定します。
             properties:
               access:
+                description: Accessは、参加者が接続するノードを指定する。problemNumberを指定した場合は、並び順がIPアドレスの末尾になる。
                 items:
                   description: AccessEndpointは、参加者が問題環境へ接続するためのエンドポイントを表します。
                   properties:
@@ -653,6 +686,13 @@ spec:
                 - message: memoryBalloonが有効な場合はmemoryを省略し、それ以外はmemoryが必須です
                   rule: 'has(self.memoryBalloon) && self.memoryBalloon.enabled ? !has(self.memory)
                     : has(self.memory)'
+              problemNumber:
+                description: |-
+                  ProblemNumberは問題番号を指定する。参加者向けのVLANとIPアドレスを決めるために使う。
+                  省略すると、accessのノードに参加者向けのNICを付けない。
+                format: int32
+                minimum: 1
+                type: integer
               source:
                 description: Sourceは、問題を定義するGitリポジトリやディレクトリの情報を指定します。
                 properties:
@@ -714,6 +754,11 @@ spec:
             x-kubernetes-validations:
             - message: storageはProblemの作成後に追加や削除ができません
               rule: has(self.storage) == has(oldSelf.storage)
+            - message: problemNumberはProblemの作成後に追加や削除ができません
+              rule: has(self.problemNumber) == has(oldSelf.problemNumber)
+            - message: problemNumberを指定したProblemのaccessには、管理用のeth0を指定できません
+              rule: '!has(self.problemNumber) || self.access.all(a, a.interface !=
+                ''eth0'')'
           status:
             description: statusには、コントローラーが確認した現在の状態が入ります。
             properties:
@@ -883,6 +928,10 @@ spec:
         - message: bundle生成開始後のsourceは変更できません
           rule: '!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || self.spec.source
             == oldSelf.spec.source'
+        - message: problemNumberを指定したProblemのaccessは、bundle生成開始後は並び順も含めて変更できません
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.bundleRef) || !has(self.spec.problemNumber)
+            || self.spec.access.map(a, [a.name, a.node, a.interface]) == oldSelf.spec.access.map(a,
+            [a.name, a.node, a.interface])'
     served: true
     storage: true
     subresources:
@@ -1015,6 +1064,15 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - network-attachment-definitions
+  verbs:
+  - create
+  - get
+  - list
+  - update
 - apiGroups:
   - kubevirt.io
   resources:
@@ -1383,11 +1441,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:0c897c19ab74737a28296d18a8dc275cd809e370e88a1cc7da376c350ebe1dc0
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:b333f75c0a3430fe344cb7fc14030aee2f7c9219a672354fb3b67684242b8e73
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:9188d3c5756cf53996aba82eca00b41106515e7d
+        image: ghcr.io/ictsc/ictsc-kocto:5cf940d7653961111d8a6d47998a110dec5037cd
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
