@@ -679,8 +679,10 @@ spec:
                         || !isQuantity(string(self.max)) || !quantity(string(self.min)).isGreaterThan(quantity(string(self.max)))'
                   nestedVirtualization:
                     description: |-
-                      NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。省略時は使えない。
-                      有効にすると/dev/kvmが見え、VMは仮想化支援機能を持つノードだけに配置される。
+                      NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。
+                      省略時やfalseではIntelの仮想化支援機能（vmx）を無効にし、trueでは必須にする。
+                      trueのVMは、vmxに対応したノードだけに配置される。AMDのsvmは制御しない。
+                      作問VMは停止してから切り替わる。チームVMは初回起動時の値を使い、起動後は変わらない。
                       VMベースのcontainerlabノードなど、KVMが必要な問題だけで有効にする。
                     type: boolean
                 required:
@@ -1447,11 +1449,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:f55389e4681eb91cbc5bea99c3a23e6c19316da48ad01520891c9cc256b5e33c
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:17b2a0c53fe415c9d023ded18efcb599ddef48818d26557a30fb7d3089c54e72
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:b6c582fffd97aceccdca2c2aa91855bb887c722e
+        image: ghcr.io/ictsc/ictsc-kocto:b9721acfb773d5fb6a03be0e234d344d2e232830
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
