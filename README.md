@@ -316,7 +316,7 @@ flowchart TD
   ROOT["root PVC<br/>machine.image.containerDisk の Flatcar を取り込み<br/>容量は machine.disk（14Gi 以上）"]
 
   subgraph JOB["bundle builder Job（--bundle-builder-image）"]
-    G["Git から commit を取得<br/>公開 GitHub HTTPS・40桁の SHA"]
+    G["Git から commit を取得<br/>GitHub HTTPS・40桁の SHA"]
     S["lab を組み立てる<br/>topology を /opt/kocto/lab/topology.clab.yml へ<br/>bind などの相対パスを補正"]
     Q["コンテナイメージ込みの<br/>bundle.qcow2 を作る"]
     R["raw に変換して<br/>PVC の disk.img に保存（6Gi まで）"]
@@ -350,7 +350,7 @@ flowchart LR
 
 現在の入力条件は次のとおりです。
 
-- 公開GitHub HTTPSリポジトリと完全な小文字40桁のcommit SHAを指定します。submodule、Git LFS、symlink、Ansibleは未対応です。
+- GitHub HTTPSリポジトリと完全な小文字40桁のcommit SHAを指定します。非公開リポジトリには、後述のGitHub Appの設定が必要です。submodule、Git LFS、symlink、Ansibleは未対応です。
 - 各ノードに公開レジストリのimageを明示します。digest参照（`image@sha256:...`）は、現在のDocker archive形式との組み合わせでは未対応なので拒否します。タグは可変のため、GitのSHAだけではイメージ内容の完全な再現性は保証しません。
 - ゲストのruntimeはDockerです。`image-pull-policy`は省略、`IfNotPresent`、`Never`を使用します。`Always`とDocker以外のruntimeは、`defaults`・`kinds`・`groups`を含むいずれの定義でも拒否します。ノードで上書きされる定義も検査します。
 - `directory`以下の関連ファイルを保持し、`topologyFile`をゲストの`/opt/kocto/lab/topology.clab.yml`へ配置します。`startup-config`・`license`・`binds`・`env-files`のローカル相対パスは、元のトポロジーの位置を基準に補正します。`directory`内に収まる`../`参照は利用できます。
@@ -361,6 +361,29 @@ flowchart LR
 - ファイル参照の絶対パス・URL・環境変数・テンプレートは未対応です。`env-files`などの入力ファイルは存在する通常ファイルが必要です。`__clabNodeName__`等を使った動的なファイル参照や、配置後に生成されるファイルへのbindも対象外です。
 - labは1Gi/10000ファイル、トポロジーは1Mi、生成ディスクは6Giまでです。rootは14Gi以上を指定し、Dockerへの展開と作問に必要な空き容量も確保してください。
 - builder imageのpull Secretは、そのimageを取得するためのものです。問題用OCIイメージの認証情報をJobへ渡す機能はありません。
+
+非公開リポジトリを使う場合は、専用のGitHub Appを作ります。権限はContentsの読み取りだけにし、問題のリポジトリにだけインストールしてください。次に、認証情報のSecretをProblemのnamespaceに作り、managerの`--bundle-source-secret=kocto-github-app`でSecret名を指定します。指定はこれ以降にbundleの生成を始めるProblemに反映されます。
+
+```bash
+kubectl --context="${DEV_CONTEXT:?}" create secret generic kocto-github-app \
+  --namespace=default \
+  --from-literal=githubAppID=123456 \
+  --from-literal=githubAppInstallationID=12345678 \
+  --from-file=githubAppPrivateKey=/path/to/private-key.pem \
+  --dry-run=client -o yaml \
+  | kubectl --context="${DEV_CONTEXT:?}" apply --server-side --force-conflicts -f -
+```
+
+- 秘密鍵のファイルはリポジトリの外に置き、Secretを作ったら消してください。
+- 鍵を入れ替えるときは、新しい鍵で同じコマンドを実行し、bundleを生成できることを確かめてから、古い鍵をGitHubで削除します。漏れたときは先にGitHubで削除してください。
+- `directory`以下のファイルは非公開リポジトリのものでもすべてチームVMのディスクに入ります。解答や採点基準を置かないでください。
+- このnamespaceでProblemを作れる人は、Appをインストールしたリポジトリをすべて取得できます。
+- Appがインストールされていないリポジトリは、認証なしで取得します。
+- builderから`github.com`と`api.github.com`へHTTPSで接続できる必要があります。トークンの発行に時刻を使うので、ノードの時計も合わせてください。
+- CRD、builder、managerの順に更新してください。古いbuilderは`--source-credentials`を受け付けません。
+- Secretを先に作ってから`--bundle-source-secret`を付けてください。flagはすべてのnamespaceの新しいProblemに適用されるので、公開リポジトリだけを使うnamespaceにもSecretが必要です。
+- Secretがないとbuilder Podは起動しません。Jobの制限時間(30分)はJobの開始からbundleの完成までが対象です。
+- この機能を使い始めたら、managerを前のバージョンに戻さないでください。止めるときはバージョンを保ったままflagを外します。前のバージョンの間は`ResourceConflict`になり、新しいバージョンに戻すと直ります。
 
 Job完了・PVC Bound・writer Podの解放後にVMを作成します。失敗したJobや欠落した記録済みPVCを
 自動再生成せず、作問済みデータを保護します。既存Problemへの後付けとsource更新は対象外です。

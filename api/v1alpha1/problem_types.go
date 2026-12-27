@@ -230,6 +230,9 @@ type ProblemBundleReference struct {
 	// ImagePullSecret is a Secret name in the Problem namespace; credentials are never read or copied by the controller.
 	// +optional
 	ImagePullSecret string `json:"imagePullSecret,omitempty"`
+	// SourceSecret is a Secret name in the Problem namespace; credentials are never read or copied by the controller.
+	// +optional
+	SourceSecret string `json:"sourceSecret,omitempty"`
 	// +required
 	StorageClassName string `json:"storageClassName"`
 	// +optional

@@ -317,6 +317,117 @@ var _ = Describe("Offline Problem bundles", func() {
 		Expect(bundleJob(f).UID).To(Equal(job.UID))
 		Expect(f.problem.Status.BundleRef.ImagePullSecret).To(Equal("ghcr-pull"))
 	})
+	It("mounts the source Secret and keeps it after manager configuration changes", func() {
+		f := newBundleFixture()
+		f.reconciler.BundleSourceSecret = "github-app"
+		startBundle(f)
+		job := bundleJob(f)
+		pod := job.Spec.Template.Spec
+		Expect(pod.Volumes).To(HaveLen(3))
+		Expect(pod.Volumes[2]).To(Equal(corev1.Volume{Name: "source-credentials", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "github-app", DefaultMode: ptr.To(int32(0440))}}}))
+		Expect(pod.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "source-credentials", MountPath: "/var/run/secrets/kocto/source", ReadOnly: true}))
+		Expect(pod.Containers[0].Args).To(ContainElement("--source-credentials=/var/run/secrets/kocto/source"))
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Message).To(ContainSubstring("check that Secret github-app exists"))
+		f.reconciler.BundleSourceSecret = "other-secret"
+		f.reconcile()
+		Expect(bundleJob(f).UID).To(Equal(job.UID))
+		Expect(f.problem.Status.BundleRef.SourceSecret).To(Equal("github-app"))
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("BundleBuildPending"))
+	})
+	DescribeTable("restores a source Secret dropped from the status from the recorded Job",
+		func(ready bool) {
+			f := newBundleFixture()
+			f.reconciler.BundleSourceSecret = "github-app"
+			startBundle(f)
+			if ready {
+				finishBundle(f)
+			}
+			previous := f.problem.Status.BundleRef.DeepCopy()
+			Expect(previous.Ready).To(Equal(ready))
+			jobUID := bundleJob(f).UID
+			f.problem.Status.BundleRef.SourceSecret = ""
+			Expect(f.client.Status().Update(ctx, f.problem)).To(Succeed())
+			f.reconciler.BundleSourceSecret = "other-secret"
+			f.reconcile() // restore the name
+			Expect(f.problem.Status.BundleRef).To(Equal(previous))
+			f.reconcile() // compare the whole Job
+			Expect(f.problem.Status.BundleRef).To(Equal(previous))
+			Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).NotTo(Equal("ResourceConflict"))
+			Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "BundleReady").Reason).NotTo(Equal("ResourceConflict"))
+			Expect(bundleJob(f).UID).To(Equal(jobUID))
+		},
+		Entry("while the bundle is building", false),
+		Entry("after the bundle is ready", true),
+	)
+	DescribeTable("does not restore a source Secret from another Job",
+		func(change func(*problemFixture)) {
+			f := newBundleFixture()
+			f.reconciler.BundleSourceSecret = "github-app"
+			startBundle(f)
+			f.problem.Status.BundleRef.SourceSecret = ""
+			Expect(f.client.Status().Update(ctx, f.problem)).To(Succeed())
+			change(f)
+			f.reconcile()
+			f.reconcile()
+			Expect(f.problem.Status.BundleRef.SourceSecret).To(BeEmpty())
+			Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("ResourceConflict"))
+		},
+		Entry("with another UID", func(f *problemFixture) {
+			f.problem.Status.BundleRef.JobUID = "other-job"
+			Expect(f.client.Status().Update(ctx, f.problem)).To(Succeed())
+		}),
+		Entry("with another owner", func(f *problemFixture) {
+			job := bundleJob(f)
+			job.OwnerReferences[0].UID = "other-problem"
+			Expect(f.client.Update(ctx, job)).To(Succeed())
+		}),
+	)
+	It("changes nothing when the recorded Job has no source Secret volume", func() {
+		f := newBundleFixture()
+		startBundle(f)
+		previous := f.problem.Status.BundleRef.DeepCopy()
+		f.reconciler.BundleSourceSecret = "added-later"
+		f.reconcile()
+		Expect(f.problem.Status.BundleRef).To(Equal(previous))
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("BundleBuildPending"))
+	})
+	DescribeTable("explains why the builder Job failed",
+		func(secret, reason, detail, expected string) {
+			f := newBundleFixture()
+			f.reconciler.BundleSourceSecret = secret
+			startBundle(f)
+			job := bundleJob(f)
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: reason, Message: detail}}
+			Expect(f.client.Status().Update(ctx, job)).To(Succeed())
+			f.reconcile()
+			for _, name := range []string{"VMReady", "BundleReady"} {
+				condition := apiMeta.FindStatusCondition(f.problem.Status.Conditions, name)
+				Expect(condition.Reason).To(Equal("BundleBuildFailed"))
+				Expect(condition.Message).To(Equal(expected))
+			}
+		},
+		Entry("backoff limit", "", "BackoffLimitExceeded", "Job has reached the specified backoff limit",
+			"Bundle Job failed (BackoffLimitExceeded: Job has reached the specified backoff limit); inspect the builder Pod logs"),
+		Entry("backoff limit with a source Secret", "github-app", "BackoffLimitExceeded", "",
+			"Bundle Job failed (BackoffLimitExceeded); inspect the builder Pod logs"),
+		Entry("deadline", "", "DeadlineExceeded", "Job was active longer than specified deadline",
+			"Bundle Job failed (DeadlineExceeded: Job was active longer than specified deadline); the builder Pod may not have started"),
+		Entry("deadline with a source Secret", "github-app", "DeadlineExceeded", "",
+			"Bundle Job failed (DeadlineExceeded); the builder Pod may not have started; if the builder Pod does not start, check that Secret github-app exists in the namespace"),
+		Entry("no reason or message", "", "", "", "Bundle Job failed; inspect the builder Pod logs"),
+	)
+	It("adds no source credentials to the Job without a source Secret", func() {
+		f := newBundleFixture()
+		startBundle(f)
+		f.reconciler.BundleSourceSecret = "added-later"
+		f.reconcile()
+		pod := bundleJob(f).Spec.Template.Spec
+		Expect(pod.Volumes).To(HaveLen(2))
+		Expect(pod.Containers[0].VolumeMounts).To(HaveLen(3))
+		Expect(pod.Containers[0].Args).NotTo(ContainElement(HavePrefix("--source-credentials")))
+		Expect(f.problem.Status.BundleRef.SourceSecret).To(BeEmpty())
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Message).To(Equal("Waiting for the builder Job and a bound bundle PVC"))
+	})
 	It("keeps new Problems on the legacy path when the feature is disabled", func() {
 		f := newBundleFixture()
 		f.reconciler.BundleBuilderImage = ""

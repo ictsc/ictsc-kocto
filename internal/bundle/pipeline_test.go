@@ -127,7 +127,7 @@ printf qcow-test-output > "$2"
 			if test.cancelled {
 				cancel()
 			}
-			err = Build(ctx, source, nil, disk, filepath.Join(tools, "build-bundle.sh"))
+			err = Build(ctx, source, nil, disk, filepath.Join(tools, "build-bundle.sh"), "")
 			if (err != nil) != test.wantError {
 				t.Fatalf("Build error: %v, wanted failure %t", err, test.wantError)
 			}

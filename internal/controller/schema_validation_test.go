@@ -93,18 +93,22 @@ var _ = Describe("API transition validation", func() {
 		Expect(access).To(Equal(p.Spec.Access))
 	})
 
-	It("accepts builder Jobs and PVCs and matches the API-defaulted Job", func() {
-		p := createProblem()
-		p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: "fixed", BuilderImage: "example.invalid/builder", StorageClassName: "test"}
-		pvc, job := problemBundlePVC(p), problemBundleJob(p)
-		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
-		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, pvc)).To(Succeed()) })
-		Expect(k8sClient.Create(ctx, job)).To(Succeed())
-		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, job)).To(Succeed()) })
-		actual := &batchv1.Job{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), actual)).To(Succeed())
-		Expect(bundleJobMatches(p, actual)).To(BeTrue())
-	})
+	DescribeTable("accepts builder Jobs and PVCs and matches the API-defaulted Job",
+		func(sourceSecret string) {
+			p := createProblem()
+			p.Status.BundleRef = &labv1alpha1.ProblemBundleReference{SourceHash: "fixed", BuilderImage: "example.invalid/builder", StorageClassName: "test", SourceSecret: sourceSecret}
+			pvc, job := problemBundlePVC(p), problemBundleJob(p)
+			Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, pvc)).To(Succeed()) })
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, job)).To(Succeed()) })
+			actual := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), actual)).To(Succeed())
+			Expect(bundleJobMatches(p, actual)).To(BeTrue())
+		},
+		Entry("without a source Secret", ""),
+		Entry("with a source Secret", "github-app"),
+	)
 
 	lockProblem := func(problem *labv1alpha1.Problem) {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(problem), problem)).To(Succeed())

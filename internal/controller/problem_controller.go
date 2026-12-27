@@ -56,6 +56,7 @@ type ProblemReconciler struct {
 	StorageClass            string
 	BundleBuilderImage      string
 	BundleBuilderPullSecret string
+	BundleSourceSecret      string
 }
 
 // 以下のマーカーから、controllerが各リソースを操作するためのRBACを生成する。

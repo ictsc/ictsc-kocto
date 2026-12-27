@@ -32,12 +32,12 @@ import (
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var repositoryPathPattern = regexp.MustCompile(`^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
-// Validate deliberately supports only public GitHub HTTPS repositories initially.
-// No credentials, redirects, submodules, LFS, templates or Ansible are executed.
+// Validate deliberately supports only GitHub HTTPS repositories initially.
+// No URL credentials, redirects, submodules, LFS, templates or Ansible are accepted.
 func Validate(source labv1alpha1.ProblemSourceSpec, access []labv1alpha1.AccessEndpoint) error {
 	u, err := url.Parse(source.Repository)
 	if err != nil || len(source.Repository) > 2048 || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || !repositoryPathPattern.MatchString(u.Path) {
-		return fmt.Errorf("source.repository must be a public https://github.com/owner/repository URL without credentials or parameters")
+		return fmt.Errorf("source.repository must be an https://github.com/owner/repository URL without credentials or parameters")
 	}
 	if !commitPattern.MatchString(source.CommitHash) {
 		return fmt.Errorf("source.commitHash must be a complete lowercase 40-character commit SHA")

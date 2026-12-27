@@ -19,6 +19,7 @@ package bundle
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	labv1alpha1 "github.com/ictsc/ictsc-kocto/api/v1alpha1"
@@ -41,17 +43,48 @@ const MaxTopologyBytes int64 = 1024 * 1024
 
 var imagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]*$`)
 
-func run(ctx context.Context, dir, command string, args ...string) error {
-	cmd := exec.CommandContext(ctx, command, args...)
+func command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, os.Stdout, os.Stderr
-	// The builder has no service account token, registry credentials, or host mounts.
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	// The builder has no service account token or host mounts. The GitHub token
+	// is not part of this environment; fetchCommit adds it only for git fetch.
+	// Inherited Git variables could print the token or change where it is sent.
+	env := slices.DeleteFunc(os.Environ(), func(variable string) bool { return strings.HasPrefix(variable, "GIT_") })
+	cmd.Env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	return cmd
+}
+
+func run(ctx context.Context, dir, name string, args ...string) error {
+	return command(ctx, dir, name, args...).Run()
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := command(ctx, dir, "git", args...)
+	cmd.Stdout, cmd.Stderr = nil, nil
+	return cmd.Output()
+}
+
+// fetchCommit gives the GitHub token only to this Git process, through its
+// environment so that it never appears in arguments, URLs or files.
+func fetchCommit(ctx context.Context, dir, repository, credentials string, args []string) error {
+	cmd := command(ctx, dir, "git", args...)
+	if credentials != "" {
+		token, err := installationToken(ctx, credentials, repository)
+		if err != nil {
+			return err
+		}
+		if token != "" {
+			basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+			cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
+		}
+	}
 	return cmd.Run()
 }
 
 // Build delegates the bundle format and image collection to a pinned upstream
 // script. Only the input adapter and KubeVirt storage conversion live here.
-func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, access []labv1alpha1.AccessEndpoint, diskDir, script string) error {
+// An empty credentials directory fetches the source without authentication.
+func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, access []labv1alpha1.AccessEndpoint, diskDir, script, credentials string) error {
 	if err := Validate(source, access); err != nil {
 		return err
 	}
@@ -75,18 +108,18 @@ func Build(ctx context.Context, source labv1alpha1.ProblemSourceSpec, access []l
 	if err := git("init", "--template="); err != nil {
 		return fmt.Errorf("initialize Git: %w", err)
 	}
-	if err := git("fetch", "--depth=1", "--no-tags", "--", source.Repository, source.CommitHash); err != nil {
+	fetchArgs := append(append([]string{}, gitArgs...), "fetch", "--depth=1", "--no-tags", "--", source.Repository, source.CommitHash)
+	if err := fetchCommit(ctx, repo, source.Repository, credentials, fetchArgs); err != nil {
 		return fmt.Errorf("fetch commit: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "FETCH_HEAD^{commit}")
-	actual, err := cmd.Output()
+	actual, err := gitOutput(ctx, work, "-C", repo, "rev-parse", "FETCH_HEAD^{commit}")
 	if err != nil || strings.TrimSpace(string(actual)) != source.CommitHash {
 		return fmt.Errorf("fetched commit does not match source.commitHash")
 	}
 	if err := git("-c", "advice.detachedHead=false", "checkout", "--detach", source.CommitHash); err != nil {
 		return fmt.Errorf("checkout commit: %w", err)
 	}
-	index, err := exec.CommandContext(ctx, "git", "-C", repo, "ls-files", "--stage").Output()
+	index, err := gitOutput(ctx, work, "-C", repo, "ls-files", "--stage")
 	if err != nil {
 		return err
 	}
