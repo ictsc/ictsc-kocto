@@ -114,7 +114,6 @@ func TestAuthorAccess(t *testing.T) {
 	checkNAD(f.client, name, 3010)
 	n := readNAD(f.client, name)
 	n.SetLabels(nil)
-	n.Object["spec"] = map[string]any{"config": "bad"}
 	Expect(f.client.Update(ctx, n)).To(Succeed())
 	vm.Spec.Template.Spec.Networks = nil
 	Expect(f.client.Update(ctx, vm)).To(Succeed())
@@ -129,19 +128,13 @@ func TestAuthorAccess(t *testing.T) {
 	Expect(f.client.Update(ctx, vm)).To(Succeed())
 	f.reconcile()
 	Expect(readNAD(f.client, name).GetResourceVersion()).To(Equal(n.GetResourceVersion()))
-	f.problem.Spec.ProblemNumber = new(int32(11))
-	Expect(f.client.Update(ctx, f.problem)).To(Succeed())
-	f.reconcile()
 	Expect(f.vm().ResourceVersion).To(Equal(vm.ResourceVersion))
-	n = readNAD(f.client, name)
-	Expect(n.GetLabels()[problemNumberLabel]).To(Equal("11"))
-	Expect(n.Object["spec"]).To(HaveKeyWithValue("config", ContainSubstring(`"vlan":3011`)))
 	n.SetOwnerReferences(nil)
 	Expect(f.client.Update(ctx, n)).To(Succeed())
 	f.reconcile()
 	Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("AccessNetworkConflict"))
 	Expect(apiMeta.IsStatusConditionTrue(f.problem.Status.Conditions, "BundleReady")).To(BeTrue())
-	n.SetLabels(map[string]string{problemUIDLabel: "other", problemNumberLabel: "11"})
+	n.SetLabels(map[string]string{problemUIDLabel: "other", problemNumberLabel: "10"})
 	Expect(f.client.Update(ctx, n)).To(Succeed())
 	f.reconcile()
 	Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("ProblemNumberConflict"))
@@ -150,6 +143,73 @@ func TestAuthorAccess(t *testing.T) {
 	Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 	Expect(f.vm().ResourceVersion).To(Equal(vm.ResourceVersion))
 
+}
+
+func TestAuthorAccessChangesAfterStop(t *testing.T) {
+	cfg := accessFixtureConfig(t)
+	shifted := cfg
+	shifted.VLANBase = 1100
+	for name, tc := range map[string]struct {
+		number int32
+		config accessnet.Config
+		label  string
+		vlan   int
+	}{
+		"problemNumber": {11, cfg, "11", 3011},
+		"flag":          {10, shifted, "10", 3110},
+	} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+			f := newBundleFixture()
+			numbered(f)
+			f.reconciler.Access = cfg
+			startBundle(f)
+			finishBundle(f)
+			nad := nadName(f.vm().Name, 0)
+			other := f.problem.DeepCopy()
+			other.Name, other.ResourceVersion = "other", ""
+			Expect(f.client.Create(ctx, other)).To(Succeed())
+
+			f.problem.Spec.ProblemNumber = new(tc.number)
+			Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+			f.reconciler.Access = tc.config
+			// VMIがまだなくても、停止を指示するまでNADを変えない。
+			f.reconcile()
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
+			checkNAD(f.client, nad, 3010)
+
+			vmi, pod := f.instanceAndPod()
+			vm := f.vm()
+			vm.Status.RunStrategy = virtv1.RunStrategyAlways
+			Expect(f.client.Status().Update(ctx, vm)).To(Succeed())
+			expectWaiting := func() {
+				f.reconcile()
+				Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("VMReconfiguring"))
+				Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyHalted))
+				checkNAD(f.client, nad, 3010)
+				user, err := problemNumberUser(ctx, f.client, other)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(user).To(Equal("Problem default/author"))
+			}
+			expectWaiting()
+			Expect(f.client.Delete(ctx, vmi)).To(Succeed())
+			expectWaiting()
+			Expect(f.client.Delete(ctx, pod)).To(Succeed())
+			expectWaiting()
+			// VMIがない間、KubeVirtはObservedGenerationを更新しない。
+			vm = f.vm()
+			vm.Generation = 5
+			Expect(f.client.Update(ctx, vm)).To(Succeed())
+			vm.Status.ObservedGeneration = 4
+			vm.Status.RunStrategy = virtv1.RunStrategyHalted
+			Expect(f.client.Status().Update(ctx, vm)).To(Succeed())
+			f.reconcile()
+			n := readNAD(f.client, nad)
+			Expect(n.GetLabels()[problemNumberLabel]).To(Equal(tc.label))
+			Expect(n.Object["spec"]).To(HaveKeyWithValue("config", ContainSubstring(fmt.Sprintf(`"vlan":%d}`, tc.vlan))))
+			Expect(*f.vm().Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+		})
+	}
 }
 
 func TestInvalidTeamNumbers(t *testing.T) {

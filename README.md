@@ -481,7 +481,8 @@ network:
 - bundleを使うProblemだけが対象です。`problemNumber`の追加と削除はProblemの作成後にはできません。`access`はbundleの生成が始まると変更できません。
 - `access`のインターフェースのMACアドレスは、`access`の順番からkoctoが決めます。全チームで同じです。
 - 別のサブネットの参加者がノードにつなぐには、ゲートウェイで送信元NATが必要です。ノードのデフォルトルートは管理用の`eth0`が優先されるため、NATがないと返信が`eth0`に出ます。
-- `problemNumber`の値は出題中でなければ変更できます。作問VMには再起動後に反映されます。
+- `problemNumber`の値は出題中でなければ変更できます。変更すると、作問VMは停止し、新しい番号で起動し直します。停止が終わるまで、元の番号はほかのProblemで使えません。
+- `--access-bridge`、`--access-author-team`、`--access-vlan-base`、`--access-vlan-team-stride`のどれかの値を変えてmanagerを再起動すると、`problemNumber`を指定したProblemの作問VMも停止し、起動し直します。
 - 作問VMにだけ、インターネットに出るNICが付きます。
 - `--access-bridge`がないと、`problemNumber`を指定したProblemの準備は進みません。起動済みの作問VMは動いたままです。
 - 出題を始めたときの設定はProblemChallengeの`status.accessNetwork`に残り、出題中は変わりません。flagの変更は次の出題から反映されます。

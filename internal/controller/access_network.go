@@ -112,7 +112,40 @@ type nadTarget struct {
 	team    int
 }
 
+// nadChangeは、作成か更新が要るNADを表す。
+type nadChange struct {
+	obj    *unstructured.Unstructured
+	create bool
+	// reconfigureは、既存の設定が変わり、使用中のVMには再起動するまで反映されないことを示す。
+	reconfigure bool
+}
+
 func ensureNADs(ctx context.Context, reader client.Reader, w client.Writer, c accessnet.Config, target nadTarget) error {
+	changes, err := planNADs(ctx, reader, c, target)
+	if err != nil {
+		return err
+	}
+	return applyNADs(ctx, w, changes)
+}
+
+func applyNADs(ctx context.Context, w client.Writer, changes []nadChange) error {
+	for _, change := range changes {
+		var err error
+		if change.create {
+			err = w.Create(ctx, change.obj)
+		} else {
+			err = w.Update(ctx, change.obj)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// planNADsは、書き込みをせずに必要な変更だけを返す。
+func planNADs(ctx context.Context, reader client.Reader, c accessnet.Config, target nadTarget) ([]nadChange, error) {
+	var changes []nadChange
 	p, owner, labels := target.problem, target.owner, target.labels
 	number := int(*p.Spec.ProblemNumber)
 	labels[problemNumberLabel] = strconv.Itoa(number)
@@ -120,7 +153,7 @@ func ensureNADs(ctx context.Context, reader client.Reader, w client.Writer, c ac
 	for i := range p.Spec.Access {
 		a, err := c.Attach(number, target.team, i)
 		if err != nil {
-			return resourceFailure("InvalidAccessNetwork", err.Error())
+			return nil, resourceFailure("InvalidAccessNetwork", err.Error())
 		}
 		name := nadName(target.vmName, i)
 		config := nadConfig(name, c.Bridge, a)
@@ -133,9 +166,9 @@ func ensureNADs(ctx context.Context, reader client.Reader, w client.Writer, c ac
 			obj.SetNamespace(p.Namespace)
 			obj.SetOwnerReferences([]metav1.OwnerReference{owner})
 		} else if err != nil {
-			return err
+			return nil, err
 		} else if ref := metav1.GetControllerOf(obj); ref == nil || ref.UID != owner.UID || ref.Kind != owner.Kind || ref.Name != owner.Name || ref.APIVersion != owner.APIVersion || obj.GetDeletionTimestamp() != nil {
-			return resourceFailure("AccessNetworkConflict", "NetworkAttachmentDefinition "+name+" is occupied")
+			return nil, resourceFailure("AccessNetworkConflict", "NetworkAttachmentDefinition "+name+" is occupied")
 		}
 		current, _, _ := unstructured.NestedString(obj.Object, "spec", "config")
 		if current == config && maps.Equal(obj.GetLabels(), labels) {
@@ -143,18 +176,11 @@ func ensureNADs(ctx context.Context, reader client.Reader, w client.Writer, c ac
 		}
 		obj.SetLabels(labels)
 		if err := unstructured.SetNestedField(obj.Object, config, "spec", "config"); err != nil {
-			return err
+			return nil, err
 		}
-		if create {
-			err = w.Create(ctx, obj)
-		} else {
-			err = w.Update(ctx, obj)
-		}
-		if err != nil {
-			return err
-		}
+		changes = append(changes, nadChange{obj: obj, create: create, reconfigure: !create && current != config})
 	}
-	return nil
+	return changes, nil
 }
 
 func setAccessNICs(vm *virtv1.VirtualMachine, count int, servers []string, author bool) {

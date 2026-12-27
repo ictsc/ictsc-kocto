@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -234,9 +235,12 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{Requeue: true}, nil
 	}
 	desired := problemVirtualMachine(problem)
+	var nadChanges []nadChange
 	if active {
 		owner := metav1.NewControllerRef(problem, labv1alpha1.GroupVersion.WithKind("Problem"))
-		if err := ensureNADs(ctx, r.reader(), r.Client, r.Access, nadTarget{problem, *owner, problemLabels(problem), vmName, r.Access.AuthorTeam}); err != nil {
+		var err error
+		nadChanges, err = planNADs(ctx, r.reader(), r.Access, nadTarget{problem, *owner, problemLabels(problem), vmName, r.Access.AuthorTeam})
+		if err != nil {
 			if failure, ok := err.(*challengeResourceError); ok {
 				return r.problemState(ctx, problem, failure.reason, failure.message, false, false, nil, diskRef)
 			}
@@ -248,6 +252,9 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// VM自体を失っても、上で所有関係と取り込み完了を確認した既存PVCから再作成する。
 		// VMI単体の障害処理と再起動はKubeVirtに委ね、ここでは強制削除しない。
 		if err := controllerutil.SetControllerReference(problem, desired, r.Scheme); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := applyNADs(ctx, r.Client, nadChanges); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.Create(ctx, desired); err != nil {
@@ -279,14 +286,22 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	resize := domain.CPU == nil || domain.CPU.Cores != desired.Spec.Template.Spec.Domain.CPU.Cores ||
 		domain.Memory == nil || domain.Memory.Guest == nil || domain.Memory.Guest.Cmp(*desiredDomain.Memory.Guest) != 0 ||
 		requested.Cmp(desiredRequested) != 0 || balloonEnabled != desiredBalloonEnabled
-	if resize {
-		// 設定変更は停止後に行う。起動中のVMIへCPUやメモリを直接反映する処理ではない。
+	// 停止前にNADを書き換えると、VMが使っているVLANと問題番号が空いたように見える。
+	rewire := slices.ContainsFunc(nadChanges, func(c nadChange) bool { return c.reconfigure })
+	if resize || rewire {
+		// 設定変更は停止後に行う。起動中のVMIへ直接反映する処理ではない。
 		stopped, stopErr := r.problemStopped(ctx, problem, vm)
 		if stopErr != nil {
 			return ctrl.Result{}, stopErr
 		}
+		halting := vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == virtv1.RunStrategyHalted && vm.Spec.Running == nil
+		// VMIが一時的にないだけなら、NADを書き換える間に古いVLANで起動することがある。
+		// status.runStrategyは、KubeVirtが停止の指示を処理するとHaltedになる。一度も起動していなければ空のまま。
+		if rewire && (!halting || (vm.Status.RunStrategy != "" && vm.Status.RunStrategy != virtv1.RunStrategyHalted)) {
+			stopped = false
+		}
 		if !stopped {
-			if vm.Spec.RunStrategy == nil || *vm.Spec.RunStrategy != virtv1.RunStrategyHalted || vm.Spec.Running != nil {
+			if !halting {
 				halted := virtv1.RunStrategyHalted
 				vm.Spec.RunStrategy = &halted
 				vm.Spec.Running = nil
@@ -294,11 +309,13 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return ctrl.Result{}, err
 				}
 			}
-			result, stateErr := r.problemState(ctx, problem, "VMReconfiguring", "Stopping the author VM before changing CPU or memory", false, false, ref, diskRef)
+			result, stateErr := r.problemState(ctx, problem, "VMReconfiguring", "Stopping the author VM before changing CPU, memory or access networks", false, false, ref, diskRef)
 			// VMIやPodの変更通知に加え、停止待ちを5秒ごとに確認する。
 			result.RequeueAfter = 5 * time.Second
 			return result, stateErr
 		}
+	}
+	if resize {
 		// VMIとPodが消えたので、VMの次回起動用テンプレートを更新する。root PVCは変更しない。
 		if domain.CPU == nil {
 			domain.CPU = &virtv1.CPU{}
@@ -313,6 +330,9 @@ func (r *ProblemReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		domain.Resources.Requests[corev1.ResourceMemory] = desiredRequested
 		domain.Devices.AutoattachMemBalloon = desiredDomain.Devices.AutoattachMemBalloon
+	}
+	if err := applyNADs(ctx, r.Client, nadChanges); err != nil {
+		return ctrl.Result{}, err
 	}
 	// 設定変更後やロック解除後はAlwaysへ戻し、既存PVCからの起動をKubeVirtへ依頼する。
 	// runningとrunStrategyは併用できないため、古いrunning指定は外す。
