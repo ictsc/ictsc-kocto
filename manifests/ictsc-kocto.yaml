@@ -677,6 +677,12 @@ spec:
                     - message: memoryBalloon.minはmax以下にしてください
                       rule: '!has(self.min) || !has(self.max) || !isQuantity(string(self.min))
                         || !isQuantity(string(self.max)) || !quantity(string(self.min)).isGreaterThan(quantity(string(self.max)))'
+                  nestedVirtualization:
+                    description: |-
+                      NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。省略時は使えない。
+                      有効にすると/dev/kvmが見え、VMは仮想化支援機能を持つノードだけに配置される。
+                      VMベースのcontainerlabノードなど、KVMが必要な問題だけで有効にする。
+                    type: boolean
                 required:
                 - cpu
                 - disk
@@ -1441,11 +1447,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:1154a1a4ee712986ec52b1ac15d1cb3aae52550d31290ae731d1c6e90dfe328a
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:f55389e4681eb91cbc5bea99c3a23e6c19316da48ad01520891c9cc256b5e33c
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:91e6d992acaec5cf7099abf27fb2a10f85196add
+        image: ghcr.io/ictsc/ictsc-kocto:b6c582fffd97aceccdca2c2aa91855bb887c722e
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
