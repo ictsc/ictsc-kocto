@@ -260,8 +260,6 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 		vm.Annotations[challengeSnapshotAnnotation] = string(snapshot.UID)
 		vm.Spec.Template.ObjectMeta.Labels = challengeLabels(c, team.ID)
 		vm.Spec.Template.Spec.NodeSelector = c.Spec.Placement.NodeSelector
-		// 作問VMで有効にしたKVMは引き継ぐ。vmxの指定がない古いSnapshotから復元したVMでは、初回起動の前に無効にする。
-		setNestedKVM(&vm.Spec.Template.Spec.Domain, nestedKVMEnabled(&vm.Spec.Template.Spec.Domain))
 		if err := r.Update(ctx, vm); err != nil {
 			return err
 		}
@@ -274,7 +272,7 @@ func (r *ProblemChallengeReconciler) reconcileTeam(ctx context.Context, c *labv1
 		teamCondition(c, team, "Ready", false, "DiskPending", "Waiting for a bound PVC and completed restore")
 		return nil
 	}
-	return r.startAndObserveTeam(ctx, c, team, vm)
+	return r.startAndObserveTeam(ctx, c, team, vm, p.Spec.Machine.NestedVirtualization)
 }
 
 // 復元元のCSI snapshotと固定PVC名を照合してから所有参照を追加する。
@@ -380,7 +378,7 @@ func (r *ProblemChallengeReconciler) claimTeamDisk(ctx context.Context, c *labv1
 
 // 起動要求を送る前にVMへ記録する。送信と記録の間に落ちた場合は自動再送せず、運営による再試行に委ねる。
 // startの受理とVMIの実在を分けて確認し、最初のVMIのUIDを記録して別の実行へ切り替わることを検出する。
-func (r *ProblemChallengeReconciler) startAndObserveTeam(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, vm *virtv1.VirtualMachine) error {
+func (r *ProblemChallengeReconciler) startAndObserveTeam(ctx context.Context, c *labv1alpha1.ProblemChallenge, team *labv1alpha1.ProblemChallengeTeamStatus, vm *virtv1.VirtualMachine, nestedVirtualization bool) error {
 	vmi := &virtv1.VirtualMachineInstance{}
 	err := r.reader().Get(ctx, client.ObjectKeyFromObject(vm), vmi)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -451,6 +449,9 @@ func (r *ProblemChallengeReconciler) startAndObserveTeam(ctx context.Context, c 
 		vm.Annotations = map[string]string{}
 	}
 	vm.Annotations[challengeStartAttemptAnnotation] = string(c.UID)
+	// チームVMは後から直せないため、Snapshotの内容によらず、初回起動の直前にProblemの指定へ合わせる。
+	// ProblemのspecとgenerationはChallengeの間は変わらない。
+	setNestedKVM(&vm.Spec.Template.Spec.Domain, nestedVirtualization)
 	if err := r.Update(ctx, vm); err != nil {
 		return err
 	}

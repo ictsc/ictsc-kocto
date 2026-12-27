@@ -116,8 +116,10 @@ type ProblemMachineSpec struct {
 	// +required
 	CPU int32 `json:"cpu"`
 
-	// NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。省略時は使えない。
-	// 有効にすると/dev/kvmが見え、VMは仮想化支援機能を持つノードだけに配置される。
+	// NestedVirtualizationは、VMの中でKVMを使えるようにするかを指定する。
+	// 省略時やfalseではIntelの仮想化支援機能（vmx）を無効にし、trueでは必須にする。
+	// trueのVMは、vmxに対応したノードだけに配置される。AMDのsvmは制御しない。
+	// 作問VMは停止してから切り替わる。チームVMは初回起動時の値を使い、起動後は変わらない。
 	// VMベースのcontainerlabノードなど、KVMが必要な問題だけで有効にする。
 	// +optional
 	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`

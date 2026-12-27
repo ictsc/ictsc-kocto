@@ -19,7 +19,6 @@ package controller
 import (
 	"crypto/sha256"
 	"fmt"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -117,11 +116,6 @@ func setNestedKVM(domain *virtv1.DomainSpec, enabled bool) bool {
 	}
 	domain.CPU.Features = append(domain.CPU.Features, virtv1.CPUFeature{Name: nestedKVMFeature, Policy: policy})
 	return true
-}
-
-// nestedKVMEnabledは、作問VMの設定でKVMが明示的に有効にされているかを返す。
-func nestedKVMEnabled(domain *virtv1.DomainSpec) bool {
-	return domain.CPU != nil && slices.Contains(domain.CPU.Features, virtv1.CPUFeature{Name: nestedKVMFeature, Policy: nestedKVMOn})
 }
 
 // problemVirtualMachineは、ProblemのCPU/メモリと取り込み済みPVCを使うVMの定義を組み立てる。

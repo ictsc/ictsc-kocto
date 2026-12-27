@@ -473,11 +473,21 @@ var _ = Describe("Author VM lifecycle", func() {
 		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Status).To(Equal(metav1.ConditionTrue))
 	})
 
-	It("disables nested KVM on a new author VM", func() {
+	DescribeTable("sets nested KVM when creating an author VM", func(enabled bool, policy string) {
 		f := newProblemFixture()
-		f.boot()
-		Expect(f.vm().Spec.Template.Spec.Domain.CPU.Features).To(ConsistOf(virtv1.CPUFeature{Name: "vmx", Policy: "disable"}))
-	})
+		f.problem.Spec.Machine.NestedVirtualization = enabled
+		Expect(f.client.Update(ctx, f.problem)).To(Succeed())
+		f.reconcile()
+		f.finishImport()
+		f.reconcile()
+		// Check right after creation, before a later reconcile could correct the template.
+		vm := f.vm()
+		Expect(*vm.Spec.RunStrategy).To(Equal(virtv1.RunStrategyAlways))
+		Expect(vm.Spec.Template.Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: policy}}))
+	},
+		Entry("disables it by default", false, "disable"),
+		Entry("requires it when the Problem opts in", true, "require"),
+	)
 
 	It("stops the author VM before switching nested KVM on and off", func() {
 		f := newProblemFixture()

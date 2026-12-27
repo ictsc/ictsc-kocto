@@ -229,6 +229,14 @@ func (f *challengeFixture) finishClone(id string) *virtv1.VirtualMachine {
 	return vm
 }
 
+// teamVMI returns the VMI that the fixture copied from the VM template at the first start.
+func (f *challengeFixture) teamVMI(id string) *virtv1.VirtualMachineInstance {
+	_, name, _ := challengeTeamNames(f.challenge, id)
+	vmi := &virtv1.VirtualMachineInstance{}
+	Expect(f.client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.challenge.Namespace}, vmi)).To(Succeed())
+	return vmi
+}
+
 func (f *challengeFixture) bootTeams() {
 	f.quiesce()
 	f.finishSnapshot()
@@ -964,8 +972,10 @@ var _ = Describe("Challenge lifecycle", func() {
 		}
 	})
 
-	DescribeTable("sets nested KVM before starting restored team VMs", func(saved []virtv1.CPUFeature, policy string) {
+	DescribeTable("starts team VMs with the nested KVM setting of the Problem", func(enabled bool, saved []virtv1.CPUFeature, policy string) {
 		f := newChallengeFixture()
+		f.problem.Spec.Machine.NestedVirtualization = enabled
+		Expect(f.client.Update(ctx, f.problem)).To(Succeed())
 		f.quiesce()
 		vm := f.vm()
 		vm.Spec.Template.Spec.Domain.CPU.Features = saved
@@ -976,17 +986,43 @@ var _ = Describe("Challenge lifecycle", func() {
 		f.reconcileChallenge()
 		f.reconcileChallenge()
 		for _, id := range []string{"a", "b"} {
-			_, name, _ := challengeTeamNames(f.challenge, id)
-			// The fixture copies the VM template into the VMI at the first start.
-			vmi := &virtv1.VirtualMachineInstance{}
-			Expect(f.client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.challenge.Namespace}, vmi)).To(Succeed())
-			Expect(vmi.Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: policy}}))
+			Expect(f.teamVMI(id).Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: policy}}))
 		}
 	},
-		Entry("disables it for a snapshot without a vmx setting", nil, "disable"),
-		Entry("keeps it disabled", []virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}, "disable"),
-		Entry("keeps it enabled when the author VM opted in", []virtv1.CPUFeature{{Name: "vmx", Policy: "require"}}, "require"),
+		Entry("disabled, snapshot without a vmx setting", false, nil, "disable"),
+		Entry("disabled, snapshot disables vmx", false, []virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}, "disable"),
+		Entry("disabled, snapshot requires vmx", false, []virtv1.CPUFeature{{Name: "vmx", Policy: "require"}}, "disable"),
+		Entry("enabled, snapshot without a vmx setting", true, nil, "require"),
+		Entry("enabled, snapshot requires vmx", true, []virtv1.CPUFeature{{Name: "vmx", Policy: "require"}}, "require"),
 	)
+
+	It("disables nested KVM on a team VM that an older controller adopted but did not start", func() {
+		f := newChallengeFixture()
+		f.quiesce()
+		f.finishSnapshot()
+		f.finishClone("a")
+		f.finishClone("b")
+		_, name, pvcName := challengeTeamNames(f.challenge, "a")
+		key := types.NamespacedName{Name: pvcName, Namespace: f.challenge.Namespace}
+		// A pending PVC lets the controller adopt the VM without starting it.
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
+		pvc.Status.Phase = corev1.ClaimPending
+		Expect(f.client.Status().Update(ctx, pvc)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(f.starts[name]).To(BeZero())
+		vm := &virtv1.VirtualMachine{}
+		Expect(f.client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.challenge.Namespace}, vm)).To(Succeed())
+		Expect(ownedByChallenge(vm, f.challenge)).To(BeTrue())
+		vm.Spec.Template.Spec.Domain.CPU.Features = nil
+		Expect(f.client.Update(ctx, vm)).To(Succeed())
+		Expect(f.client.Get(ctx, key, pvc)).To(Succeed())
+		pvc.Status.Phase = corev1.ClaimBound
+		Expect(f.client.Status().Update(ctx, pvc)).To(Succeed())
+		f.reconcileChallenge()
+		Expect(f.starts[name]).To(Equal(1))
+		Expect(f.teamVMI("a").Spec.Domain.CPU.Features).To(Equal([]virtv1.CPUFeature{{Name: "vmx", Policy: "disable"}}))
+	})
 
 	It("does not resnapshot or restart team VMs when the author VM readiness is lost after deployment", func() {
 		f := newChallengeFixture()
