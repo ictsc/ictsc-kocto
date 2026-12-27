@@ -306,8 +306,9 @@ func TestStageAccess(t *testing.T) {
 		if strings.Contains(extra, "endpoints") {
 			want = append(want, map[string]any{"endpoints": []any{"n1:eth2", "n2:eth2"}})
 		}
+		macs := []string{"02:00:00:00:00:01", "02:00:00:00:00:02"}
 		for i, host := range []string{"eno101", "eno102"} {
-			want = append(want, map[string]any{"type": "macvlan", "mode": "passthru", "host-interface": host, "endpoint": map[string]any{"node": spec.Access[i].Node, "interface": "eth1"}})
+			want = append(want, map[string]any{"type": "macvlan", "mode": "passthru", "host-interface": host, "endpoint": map[string]any{"node": spec.Access[i].Node, "interface": "eth1", "mac": macs[i]}})
 		}
 		if !reflect.DeepEqual(links, want) {
 			t.Errorf("links: %#v, want %#v", links, want)

@@ -147,3 +147,9 @@ func NIC(index int) (acpiIndex int, hostInterface string) {
 	acpiIndex = 101 + index
 	return acpiIndex, fmt.Sprintf("eno%d", acpiIndex)
 }
+
+// MACは、VMのNICとcontainerlabのノードの両方に付ける。KubeVirtのDHCPはVMのNICと同じMACにだけ答える。
+// トポロジーは全チームで共通なので、チームや問題では変えない。
+func MAC(index int) string {
+	return fmt.Sprintf("02:00:00:00:00:%02x", index+1)
+}

@@ -148,3 +148,11 @@ func TestNIC(t *testing.T) {
 		t.Fatalf("got %d, %s", index, host)
 	}
 }
+
+func TestMAC(t *testing.T) {
+	for index, want := range map[int]string{0: "02:00:00:00:00:01", 252: "02:00:00:00:00:fd"} {
+		if got := MAC(index); got != want {
+			t.Errorf("MAC(%d) = %s, want %s", index, got, want)
+		}
+	}
+}

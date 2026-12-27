@@ -106,6 +106,7 @@ func TestAuthorAccess(t *testing.T) {
 	Expect(s.Domain.Devices.Interfaces).To(HaveLen(2))
 	Expect(s.Domain.Devices.Interfaces[0].Bridge).NotTo(BeNil())
 	Expect(s.Domain.Devices.Interfaces[0].ACPIIndex).To(Equal(101))
+	Expect(s.Domain.Devices.Interfaces[0].MacAddress).To(Equal("02:00:00:00:00:01"))
 	Expect(s.Domain.Devices.Interfaces[1].Masquerade).NotTo(BeNil())
 	Expect(s.Networks[1].Pod).NotTo(BeNil())
 	Expect(s.DNSConfig.Nameservers).To(Equal([]string{"1.1.1.1"}))
@@ -123,7 +124,8 @@ func TestAuthorAccess(t *testing.T) {
 	Expect(n.GetLabels()[problemUIDLabel]).To(Equal(string(f.problem.UID)))
 	vm = f.vm()
 	Expect(vm.Spec.Template.Spec.Networks).To(Equal(s.Networks))
-	vm.Spec.Template.Spec.Domain.Devices.Interfaces[0].MacAddress = "02:00:00:00:00:01"
+	// KubeVirtが補うMACアドレスは差分とみなさない。
+	vm.Spec.Template.Spec.Domain.Devices.Interfaces[1].MacAddress = "02:aa:00:00:00:01"
 	Expect(f.client.Update(ctx, vm)).To(Succeed())
 	f.reconcile()
 	Expect(readNAD(f.client, name).GetResourceVersion()).To(Equal(n.GetResourceVersion()))

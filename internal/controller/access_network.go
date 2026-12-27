@@ -169,7 +169,7 @@ func setAccessNICs(vm *virtv1.VirtualMachine, count int, servers []string, autho
 	for i := range count {
 		name := fmt.Sprintf("access-%d", i)
 		index, _ := accessnet.NIC(i)
-		d.Interfaces = append(d.Interfaces, virtv1.Interface{Name: name, Model: "virtio", ACPIIndex: index, InterfaceBindingMethod: virtv1.InterfaceBindingMethod{Bridge: &virtv1.InterfaceBridge{}}})
+		d.Interfaces = append(d.Interfaces, virtv1.Interface{Name: name, Model: "virtio", MacAddress: accessnet.MAC(i), ACPIIndex: index, InterfaceBindingMethod: virtv1.InterfaceBindingMethod{Bridge: &virtv1.InterfaceBridge{}}})
 		s.Networks = append(s.Networks, virtv1.Network{Name: name, NetworkSource: virtv1.NetworkSource{Multus: &virtv1.MultusNetwork{NetworkName: nadName(vm.Name, i)}}})
 	}
 	if author {
@@ -194,9 +194,9 @@ func accessMatches(vm, desired *virtv1.VirtualMachine) bool {
 		slices.EqualFunc(current.Networks, want.Networks, networkMatches)
 }
 
-// KubeVirtが補うMACアドレスなどは比べない。
+// koctoが決めないMACアドレスなど、KubeVirtが補う値は比べない。
 func interfaceMatches(a, b virtv1.Interface) bool {
-	return a.Name == b.Name && a.Model == b.Model && a.ACPIIndex == b.ACPIIndex &&
+	return (b.MacAddress == "" || a.MacAddress == b.MacAddress) && a.Name == b.Name && a.Model == b.Model && a.ACPIIndex == b.ACPIIndex &&
 		(a.Bridge == nil) == (b.Bridge == nil) && (a.Masquerade == nil) == (b.Masquerade == nil)
 }
 

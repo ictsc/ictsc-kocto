@@ -486,7 +486,7 @@ func appendAccessLinks(topology, nodes map[string]any, access []labv1alpha1.Acce
 		}
 		links = append(links, map[string]any{
 			"type": "macvlan", "mode": "passthru", "host-interface": host,
-			"endpoint": map[string]any{"node": a.Node, "interface": a.Interface},
+			"endpoint": map[string]any{"node": a.Node, "interface": a.Interface, "mac": accessnet.MAC(i)},
 		})
 	}
 	topology["links"] = links
