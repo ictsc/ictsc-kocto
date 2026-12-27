@@ -212,6 +212,35 @@ func TestAuthorAccessChangesAfterStop(t *testing.T) {
 	}
 }
 
+func TestLockLostBeforeAccessChecks(t *testing.T) {
+	cfg := accessFixtureConfig(t)
+	reserved := cfg
+	reserved.AuthorTeam = 1
+	for name, after := range map[string]accessnet.Config{"disabled": {}, "invalid teams": reserved} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+			g := newChallengeFixture()
+			numbered(g.problemFixture)
+			g.reconciler.Access = cfg
+			g.challenge.Spec.Teams[0].TeamNumber = new(int32(1))
+			g.challenge.Spec.Teams[1].TeamNumber = new(int32(2))
+			Expect(g.client.Update(ctx, g.challenge)).To(Succeed())
+			g.enableBundle()
+			g.bootTeams()
+			Expect(apiMeta.IsStatusConditionTrue(g.challenge.Status.Conditions, "Accepted")).To(BeTrue())
+
+			Expect(g.client.Get(ctx, client.ObjectKeyFromObject(g.problem), g.problem)).To(Succeed())
+			g.problem.Status.ActiveChallenge = nil
+			Expect(g.client.Status().Update(ctx, g.problem)).To(Succeed())
+			g.reconciler.Access = after
+			g.reconcileChallenge()
+			failed := apiMeta.FindStatusCondition(g.challenge.Status.Conditions, "Failed")
+			Expect(failed).NotTo(BeNil())
+			Expect(failed.Reason).To(Equal("LockLost"))
+		})
+	}
+}
+
 func TestInvalidTeamNumbers(t *testing.T) {
 	cfg := accessFixtureConfig(t)
 	for _, number := range []*int32{nil, new(int32(1)), new(int32(20)), new(int32(40))} {

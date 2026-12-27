@@ -242,6 +242,15 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 		return nil, false, result, e
 	}
 	if p.Status.ActiveChallenge == nil {
+		if !p.DeletionTimestamp.IsZero() {
+			challengeCondition(c, "Accepted", false, "ProblemDeleting", "Do not accept a Problem being deleted")
+			result, e := r.waitChallenge(ctx, c, "ProblemDeleting", "Do not accept a Problem being deleted", false)
+			return nil, false, result, e
+		}
+		if apiMeta.IsStatusConditionTrue(c.Status.Conditions, "Accepted") {
+			result, e := r.failChallenge(ctx, c, "LockLost", "The accepted Challenge no longer owns the lock")
+			return nil, false, result, e
+		}
 		var accessNetwork *labv1alpha1.AccessNetworkStatus
 		if p.Spec.ProblemNumber != nil {
 			if !r.Access.Enabled() {
@@ -255,15 +264,6 @@ func (r *ProblemChallengeReconciler) acquireProblem(ctx context.Context, c *labv
 				return nil, false, result, e
 			}
 			accessNetwork = recordAccessNetwork(r.Access)
-		}
-		if !p.DeletionTimestamp.IsZero() {
-			challengeCondition(c, "Accepted", false, "ProblemDeleting", "Do not accept a Problem being deleted")
-			result, e := r.waitChallenge(ctx, c, "ProblemDeleting", "Do not accept a Problem being deleted", false)
-			return nil, false, result, e
-		}
-		if apiMeta.IsStatusConditionTrue(c.Status.Conditions, "Accepted") {
-			result, e := r.failChallenge(ctx, c, "LockLost", "The accepted Challenge no longer owns the lock")
-			return nil, false, result, e
 		}
 		ready, err := r.sourceReady(ctx, p)
 		if err != nil {
