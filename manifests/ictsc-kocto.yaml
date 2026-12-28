@@ -820,6 +820,10 @@ spec:
                     type: boolean
                   sourceHash:
                     type: string
+                  sourceSecret:
+                    description: SourceSecret is a Secret name in the Problem namespace;
+                      credentials are never read or copied by the controller.
+                    type: string
                   storageClassName:
                     type: string
                 required:
@@ -1449,11 +1453,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:6eed968c5cfaaf7dd95d728e33c3c33451d1af882a79c1e2cb292cae44b1e55d
+        - --bundle-builder-image=ghcr.io/ictsc/ictsc-kocto-bundle-builder@sha256:183f6eb7d99ea94751adbc691d144384b2da5213a8c16a74f53d8d6e5d618f8f
         - --bundle-builder-pull-secret=ghcr-pull
         command:
         - /manager
-        image: ghcr.io/ictsc/ictsc-kocto:f1be04610c16b663ceb8974eb8b5eb60b107df63
+        image: ghcr.io/ictsc/ictsc-kocto:058a4f01222b0217f539bf4916ed0e41c4b3e1c4
         imagePullPolicy: Always
         livenessProbe:
           httpGet:
