@@ -298,8 +298,11 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 		}
 		complete = complete || c.Type == batchv1.JobComplete && c.Status == corev1.ConditionTrue
 	}
-	if !complete || pvc.Status.Phase != corev1.ClaimBound {
+	if !complete {
 		return state("BundleBuildPending", "Waiting for the builder Job and a bound bundle PVC"+sourceSecretHint(ref.SourceSecret))
+	}
+	if pvc.Status.Phase != corev1.ClaimBound {
+		return state("BundleBuildPending", "Waiting for a bound bundle PVC")
 	}
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(p.Namespace), client.MatchingLabels{"batch.kubernetes.io/controller-uid": string(job.UID)}); err != nil {

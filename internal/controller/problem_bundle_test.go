@@ -359,6 +359,32 @@ var _ = Describe("Offline Problem bundles", func() {
 		Entry("while the bundle is building", false),
 		Entry("after the bundle is ready", true),
 	)
+	It("restores the source Secret before the Job UID is recorded", func() {
+		f := newBundleFixture()
+		f.reconciler.BundleSourceSecret = "github-app"
+		startBundle(f)
+		previous := f.problem.Status.BundleRef.DeepCopy()
+		f.problem.Status.BundleRef.SourceSecret = ""
+		f.problem.Status.BundleRef.JobUID = ""
+		Expect(f.client.Status().Update(ctx, f.problem)).To(Succeed())
+		f.reconcile() // restore the name
+		f.reconcile() // record the UID
+		f.reconcile() // compare the whole Job
+		Expect(f.problem.Status.BundleRef).To(Equal(previous))
+		Expect(apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady").Reason).To(Equal("BundleBuildPending"))
+	})
+	It("does not mention the source Secret while only the PVC is pending", func() {
+		f := newBundleFixture()
+		f.reconciler.BundleSourceSecret = "github-app"
+		startBundle(f)
+		job := bundleJob(f)
+		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		Expect(f.client.Status().Update(ctx, job)).To(Succeed())
+		f.reconcile()
+		condition := apiMeta.FindStatusCondition(f.problem.Status.Conditions, "VMReady")
+		Expect(condition.Reason).To(Equal("BundleBuildPending"))
+		Expect(condition.Message).To(Equal("Waiting for a bound bundle PVC"))
+	})
 	DescribeTable("does not restore a source Secret from another Job",
 		func(change func(*problemFixture)) {
 			f := newBundleFixture()
