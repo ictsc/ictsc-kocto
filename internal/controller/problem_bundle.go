@@ -276,8 +276,9 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 		return false, ctrl.Result{}, err
 	}
 	// A manager that does not know sourceSecret drops it when it updates the
-	// status. Restore it from the recorded Job; the next pass compares the whole Job.
-	if ref.JobUID != "" && ref.JobUID == job.UID && ownedByProblem(job, p) && job.Annotations[bundleSourceAnnotation] == ref.SourceHash && job.DeletionTimestamp.IsZero() {
+	// status. Restore it from the owned Job, even if its UID is not recorded yet;
+	// the next pass compares the whole Job.
+	if (ref.JobUID == "" || ref.JobUID == job.UID) && ownedByProblem(job, p) && job.Annotations[bundleSourceAnnotation] == ref.SourceHash && job.DeletionTimestamp.IsZero() {
 		if secret := jobSecretName(job, sourceCredentialsVolume); ref.SourceSecret == "" && secret != "" {
 			ref.SourceSecret = secret
 			return false, ctrl.Result{Requeue: true}, r.saveBundle(ctx, p, ref)
