@@ -1,6 +1,7 @@
 /bin/
 /cover.out
 /dist/
+*.pem
 
 # Python test bytecode
 __pycache__/

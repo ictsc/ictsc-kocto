@@ -43,6 +43,8 @@ import (
 )
 
 const bundleSourceAnnotation = "lab.icttoracon.net/bundle-source"
+const sourceCredentialsPath = "/var/run/secrets/kocto/source"
+const sourceCredentialsVolume = "source-credentials"
 
 func problemBundleName(p *labv1alpha1.Problem) string {
 	_, root := problemResourceNames(p)
@@ -85,8 +87,44 @@ func problemBundleJob(p *labv1alpha1.Problem) *batchv1.Job {
 	if ref.ImagePullSecret != "" {
 		job.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: ref.ImagePullSecret}}
 	}
+	if ref.SourceSecret != "" {
+		pod := &job.Spec.Template.Spec
+		pod.Volumes = append(pod.Volumes, corev1.Volume{Name: sourceCredentialsVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: ref.SourceSecret, DefaultMode: ptr.To(int32(0440))}}})
+		builder := &pod.Containers[0]
+		builder.VolumeMounts = append(builder.VolumeMounts, corev1.VolumeMount{Name: sourceCredentialsVolume, MountPath: sourceCredentialsPath, ReadOnly: true})
+		builder.Args = append(builder.Args, "--source-credentials="+sourceCredentialsPath)
+	}
 	return job
 
+}
+
+// jobSecretName returns the Secret of a builder Job volume, or an empty string.
+func jobSecretName(job *batchv1.Job, volume string) string {
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.Name == volume && v.Secret != nil {
+			return v.Secret.SecretName
+		}
+	}
+	return ""
+}
+
+func sourceSecretHint(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return "; if the builder Pod does not start, check that Secret " + secret + " exists in the namespace"
+}
+
+func bundleFailureMessage(c batchv1.JobCondition, sourceSecret string) string {
+	message := "Bundle Job failed"
+	details := slices.DeleteFunc([]string{c.Reason, c.Message}, func(s string) bool { return s == "" })
+	if len(details) != 0 {
+		message += " (" + strings.Join(details, ": ") + ")"
+	}
+	if c.Reason == "DeadlineExceeded" {
+		return message + "; the builder Pod may not have started" + sourceSecretHint(sourceSecret)
+	}
+	return message + "; inspect the builder Pod logs"
 }
 
 // Compare complete VolumeSource values: a claim name alone must not authorize
@@ -188,7 +226,7 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 		if storage == "" {
 			return state("StorageClassRequired", "Specify storage before provisioning the bundle")
 		}
-		ref := &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec), BuilderImage: r.BundleBuilderImage, ImagePullSecret: r.BundleBuilderPullSecret, StorageClassName: storage}
+		ref := &labv1alpha1.ProblemBundleReference{SourceHash: bundle.SourceHash(p.Spec), BuilderImage: r.BundleBuilderImage, ImagePullSecret: r.BundleBuilderPullSecret, SourceSecret: r.BundleSourceSecret, StorageClassName: storage}
 		return false, ctrl.Result{Requeue: true}, r.saveBundle(ctx, p, ref)
 	}
 	ref := p.Status.BundleRef.DeepCopy()
@@ -237,6 +275,15 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 	} else if err != nil {
 		return false, ctrl.Result{}, err
 	}
+	// A manager that does not know sourceSecret drops it when it updates the
+	// status. Restore it from the owned Job, even if its UID is not recorded yet;
+	// the next pass compares the whole Job.
+	if (ref.JobUID == "" || ref.JobUID == job.UID) && ownedByProblem(job, p) && job.Annotations[bundleSourceAnnotation] == ref.SourceHash && job.DeletionTimestamp.IsZero() {
+		if secret := jobSecretName(job, sourceCredentialsVolume); ref.SourceSecret == "" && secret != "" {
+			ref.SourceSecret = secret
+			return false, ctrl.Result{Requeue: true}, r.saveBundle(ctx, p, ref)
+		}
+	}
 	if !ownedByProblem(job, p) || job.Annotations[bundleSourceAnnotation] != ref.SourceHash || ref.JobUID != "" && ref.JobUID != job.UID || !job.DeletionTimestamp.IsZero() || !bundleJobMatches(p, job) {
 		return state("ResourceConflict", "Bundle Job identity or build inputs do not match")
 	}
@@ -247,12 +294,15 @@ func (r *ProblemReconciler) ensureProblemBundle(ctx context.Context, p *labv1alp
 	complete := false
 	for _, c := range job.Status.Conditions {
 		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
-			return state("BundleBuildFailed", "Bundle Job failed after bounded retries; inspect Job/Pod logs")
+			return state("BundleBuildFailed", bundleFailureMessage(c, ref.SourceSecret))
 		}
 		complete = complete || c.Type == batchv1.JobComplete && c.Status == corev1.ConditionTrue
 	}
-	if !complete || pvc.Status.Phase != corev1.ClaimBound {
-		return state("BundleBuildPending", "Waiting for the builder Job and a bound bundle PVC")
+	if !complete {
+		return state("BundleBuildPending", "Waiting for the builder Job and a bound bundle PVC"+sourceSecretHint(ref.SourceSecret))
+	}
+	if pvc.Status.Phase != corev1.ClaimBound {
+		return state("BundleBuildPending", "Waiting for a bound bundle PVC")
 	}
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(p.Namespace), client.MatchingLabels{"batch.kubernetes.io/controller-uid": string(job.UID)}); err != nil {

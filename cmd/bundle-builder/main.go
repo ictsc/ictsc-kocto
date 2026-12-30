@@ -29,7 +29,7 @@ import (
 
 func main() {
 	var source labv1alpha1.ProblemSourceSpec
-	flag.StringVar(&source.Repository, "repository", "", "Public GitHub repository")
+	flag.StringVar(&source.Repository, "repository", "", "GitHub repository")
 	flag.StringVar(&source.CommitHash, "commit", "", "Exact commit SHA")
 	flag.StringVar(&source.Directory, "directory", "", "Directory in repository")
 	flag.StringVar(&source.TopologyFile, "topology", "", "Topology path relative to directory")
@@ -37,10 +37,11 @@ func main() {
 	flag.Func("access", "Ordered access endpoints as JSON", func(value string) error {
 		return json.Unmarshal([]byte(value), &access)
 	})
+	credentials := flag.String("source-credentials", "", "Directory with GitHub App credentials (empty fetches without authentication)")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
-	if err := bundle.Build(ctx, source, access, "/disk", "/opt/bundle/build-bundle.sh"); err != nil {
+	if err := bundle.Build(ctx, source, access, "/disk", "/opt/bundle/build-bundle.sh", *credentials); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -291,6 +291,10 @@ spec:
                     type: boolean
                   sourceHash:
                     type: string
+                  sourceSecret:
+                    description: SourceSecret is a Secret name in the Problem namespace;
+                      credentials are never read or copied by the controller.
+                    type: string
                   storageClassName:
                     type: string
                 required:

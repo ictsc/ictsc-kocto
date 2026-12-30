@@ -92,6 +92,7 @@ func main() {
 	var storageClass string
 	var bundleBuilderImage string
 	var bundleBuilderPullSecret string
+	var bundleSourceSecret string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
@@ -101,6 +102,7 @@ func main() {
 	flag.StringVar(&storageClass, "storage-class", "", "Fallback StorageClass for Problems without spec.storage; initial disks use Filesystem/RWO. Explicit Problem storage supports Filesystem or Block with Immediate binding.")
 	flag.StringVar(&bundleBuilderImage, "bundle-builder-image", "", "Enable offline bundle builds for new Problems using this trusted builder image (prefer @sha256 digest). Existing author disks are never converted.")
 	flag.StringVar(&bundleBuilderPullSecret, "bundle-builder-pull-secret", "", "Optional builder image pull Secret name in each Problem namespace; the controller never copies credentials.")
+	flag.StringVar(&bundleSourceSecret, "bundle-source-secret", "", "Optional GitHub App credentials Secret name in each Problem namespace, used to fetch private repositories; the controller never reads it.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -219,6 +221,7 @@ func main() {
 		StorageClass:            storageClass,
 		BundleBuilderImage:      bundleBuilderImage,
 		BundleBuilderPullSecret: bundleBuilderPullSecret,
+		BundleSourceSecret:      bundleSourceSecret,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "problem")
 		os.Exit(1)
