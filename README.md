@@ -383,7 +383,8 @@ kubectl --context="${DEV_CONTEXT:?}" create secret generic kocto-github-app \
 - CRD、builder、managerの順に更新してください。古いbuilderは`--source-credentials`を受け付けません。
 - Secretを先に作ってから`--bundle-source-secret`を付けてください。flagはすべてのnamespaceの新しいProblemに適用されるので、公開リポジトリだけを使うnamespaceにもSecretが必要です。
 - Secretがないとbuilder Podは起動しません。Jobの制限時間(30分)はJobの開始からbundleの完成までが対象です。
-- この機能を使い始めたら、managerを前のバージョンに戻さないでください。止めるときはバージョンを保ったままflagを外します。前のバージョンの間は`ResourceConflict`になり、新しいバージョンに戻すと直ります。
+- この機能を使い始めたら、managerを前のバージョンに戻さないでください。止めるときはバージョンを保ったままflagを外します。前のバージョンの間は`ResourceConflict`になり、新しいバージョンに戻すと直ります。ただし、その間にbuilderのJobが作られたProblemは、認証なしの取得に失敗して作り直しになることがあります。
+- 開発クラスタには`main`以外のブランチのpushも反映されます。この機能を含まないブランチをpushするとmanagerが前のバージョンに戻るので、flagを付ける前に、作業中のブランチへこの変更を取り込んでください。
 
 Job完了・PVC Bound・writer Podの解放後にVMを作成します。失敗したJobや欠落した記録済みPVCを
 自動再生成せず、作問済みデータを保護します。既存Problemへの後付けとsource更新は対象外です。
